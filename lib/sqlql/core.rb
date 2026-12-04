@@ -4,6 +4,10 @@ require_relative "core/quoting"
 require_relative "core/parser"
 require_relative "core/schema"
 require_relative "core/audit"
+require_relative "core/validator"
+require_relative "core/label_auth"
+require_relative "core/cte_builder"
+require_relative "core/engine"
 
 module SQLQL
   module Core

@@ -21,7 +21,21 @@ module SQLQL
       end
 
       def sql_correlation_comment
-        "/* sqlql_req=#{@request_id} */"
+        safe_id = sanitize_request_id(@request_id)
+        "/* sqlql_req=#{safe_id} */"
+      end
+
+      private
+
+      def sanitize_request_id(raw)
+        str = raw.to_s
+        out = +""
+        str.each_char do |ch|
+          if (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9") || ch == "-" || ch == "_"
+            out << ch
+          end
+        end
+        out.empty? ? "unknown" : out
       end
     end
   end
