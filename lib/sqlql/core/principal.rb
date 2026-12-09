@@ -57,7 +57,7 @@ module SQLQL
     end
 
     # Deterministic claim-to-Principal mapping rule for human OIDC and Inbound WIF
-    # (GitHub Actions, GCP Workload Identity, AWS IAM/EKS, Kubernetes ServiceAccount).
+    # (GitHub Actions, Google Cloud Workload Identity, AWS IAM/EKS, Kubernetes ServiceAccount).
     class TrustRule
       attr_reader :issuer, :audience, :match, :role, :actor_claim, :actor_prefix,
                   :context_claims, :acting_for_claim, :auth_method

@@ -59,7 +59,7 @@ lib/sqlql/
 ├── adapters/    # Runtime adapters (pg_query, pg, rack, rails, cdc, mcp, spinel_ffi)
 ├── generators/  # `sqlql new` / `sqlql g deploy` scaffolding & Terraform generators
 └── cli/         # CLI entrypoints
-terraform/       # Reusable multi-cloud Terraform modules (aws, gcp, azure, cloudflare)
+terraform/       # Reusable multi-cloud Terraform modules (aws, google_cloud, azure, cloudflare)
 docs/            # Design & protocol specifications
 test/            # test-unit test suite
 ```

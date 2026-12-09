@@ -13,7 +13,7 @@ module SQLQL
     #   sqlql version
     #   sqlql lint [files...]
     #   sqlql new <app_name> [--dir=...]
-    #   sqlql g deploy --cloud=<aws|gcp|azure|cloudflare> [--cdc=...] [--db=...]
+    #   sqlql g deploy --cloud=<aws|google_cloud|azure|cloudflare> [--cdc=...] [--db=...]
     #   sqlql db migrate [--dir=db/migrations] [--url=...] [--dry-run]
     #   sqlql db sync [--commands=db/commands] [--url=...] [--owner=...] [--app-role=...] [--prune] [--dry-run]
     class App
@@ -96,14 +96,14 @@ module SQLQL
         target_dir = "."
 
         parser = OptionParser.new do |opts|
-          opts.on("--cloud=CLOUD", "Target cloud (aws, gcp, azure, cloudflare)") { |v| cloud = v }
+          opts.on("--cloud=CLOUD", "Target cloud (aws, google_cloud, azure, cloudflare)") { |v| cloud = v }
           opts.on("--cdc=MODE", "CDC mode (pg_notify, pg_logical)") { |v| cdc = v }
           opts.on("--db=PROVIDER", "External PG provider (for cloudflare)") { |v| db = v }
           opts.on("--app-name=NAME", "App name") { |v| app_name = v }
           opts.on("--dir=DIR", "Target project root") { |v| target_dir = v }
         end
         parser.parse!(args)
-        raise ArgumentError, "--cloud is required (aws, gcp, azure, cloudflare)" if cloud.nil?
+        raise ArgumentError, "--cloud is required (aws, google_cloud, azure, cloudflare)" if cloud.nil?
 
         files = Generators::DeployGenerator.new(
           cloud: cloud,
@@ -225,7 +225,7 @@ module SQLQL
             version                        Show SQLQL version
             lint [files...]                Run Spinelable static & boundary lint
             new <app_name>                 Scaffold a standalone SQLQL application
-            g deploy --cloud=<provider>    Generate Terraform files (aws, gcp, azure, cloudflare)
+            g deploy --cloud=<provider>    Generate Terraform files (aws, google_cloud, azure, cloudflare)
             db migrate                     Apply forward-only PostgreSQL migrations
             db sync                        Sync CommandDSL SECURITY DEFINER stored procedures
         USAGE

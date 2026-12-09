@@ -25,7 +25,7 @@ class GeneratorsAndCliTest < Test::Unit::TestCase
 
   def test_sqlql_g_deploy_generates_thin_root_terraform_for_all_clouds
     Dir.mktmpdir do |dir|
-      %w[aws gcp azure cloudflare].each do |cloud|
+      %w[aws google_cloud azure cloudflare].each do |cloud|
         out = StringIO.new
         err = StringIO.new
         args = ["g", "deploy", "--cloud=#{cloud}", "--cdc=pg_logical", "--app-name=acme", "--dir=#{dir}"]

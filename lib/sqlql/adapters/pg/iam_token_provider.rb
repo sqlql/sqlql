@@ -8,7 +8,7 @@ module SQLQL
     module Pg
       # Thread-safe short-lived IAM DB authentication token cache with
       # pre-expiry refresh for Outbound WIF passwordless PostgreSQL connections
-      # (AWS RDS IAM Auth, GCP Cloud SQL IAM Auth, Azure Entra ID).
+      # (AWS RDS IAM Auth, Google Cloud SQL IAM Auth, Azure Entra ID).
       class IamTokenProvider
         def initialize(fetcher:, ttl_seconds: 900, refresh_margin_seconds: 60, clock: nil)
           @fetcher = fetcher
@@ -130,8 +130,8 @@ module SQLQL
         end
       end
 
-      # GCP Cloud SQL IAM DB Auth token provider wrapper (Cloud Run / GKE WIF).
-      class GcpCloudSqlTokenBuilder
+      # Google Cloud SQL IAM DB Auth token provider wrapper (Cloud Run / GKE WIF).
+      class GoogleCloudSqlTokenBuilder
         def initialize(token_fetcher:)
           @token_fetcher = token_fetcher
         end

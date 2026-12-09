@@ -4,11 +4,11 @@ require "fileutils"
 
 module SQLQL
   module Generators
-    # Two-layer Terraform generator (`sqlql g deploy --cloud=<aws|gcp|azure|cloudflare>`).
+    # Two-layer Terraform generator (`sqlql g deploy --cloud=<aws|google_cloud|azure|cloudflare>`).
     # Generates thin, editable root files under `infra/<cloud>/` referencing the
     # versioned SQLQL Terraform modules.
     class DeployGenerator
-      SUPPORTED_CLOUDS = %w[aws gcp azure cloudflare].freeze
+      SUPPORTED_CLOUDS = %w[aws google_cloud azure cloudflare].freeze
       SUPPORTED_CDC = %w[pg_notify pg_logical].freeze
       DEFAULT_MODULE_REF = "github.com/sqlql/sqlql//terraform"
 
@@ -74,7 +74,7 @@ module SQLQL
               enable_iam_auth = true
             }
           HCL
-        when "gcp"
+        when "google_cloud"
           <<~HCL
             module "sqlql" {
               source          = "#{module_source}"
@@ -131,7 +131,7 @@ module SQLQL
               type = string
             }
           HCL
-        when "gcp"
+        when "google_cloud"
           <<~HCL
             variable "app_name" {
               type    = string
@@ -195,7 +195,7 @@ module SQLQL
             output "writer_endpoint" { value = module.sqlql.writer_endpoint }
             output "reader_endpoint" { value = module.sqlql.reader_endpoint }
           HCL
-        when "gcp"
+        when "google_cloud"
           <<~HCL
             output "web_service_uri" { value = module.sqlql.web_service_uri }
             output "cloud_sql_connection_name" { value = module.sqlql.cloud_sql_connection_name }

@@ -35,7 +35,7 @@ sqlql/
 │       └── cli/                 # CLI commands & Spinelable linter
 ├── terraform/                   # Reusable versioned Terraform modules
 │   ├── aws/
-│   ├── gcp/
+│   ├── google_cloud/
 │   ├── azure/
 │   └── cloudflare/
 ├── docs/
@@ -73,7 +73,7 @@ CDC separates **Ingest** (capturing DB changes) from **Fanout** (pushing SSE/Web
    - In-process fanout directly to SSE connections.
 2. **Multi-node / Production**:
    - Dedicated single `sqlql-cdc` worker holds the PostgreSQL Logical Replication slot (monitoring `max_slot_wal_keep_size` to prevent WAL disk exhaustion).
-   - Publishes change events to a fanout broker (Valkey/Redis, NATS, GCP Pub/Sub, or Cloudflare Durable Objects).
+   - Publishes change events to a fanout broker (Valkey/Redis, NATS, Google Cloud Pub/Sub, or Cloudflare Durable Objects).
    - Multiple stateless `sqlql-web` nodes subscribe to the broker and push to connected SSE/WebSocket clients.
 
 ---
@@ -102,10 +102,10 @@ CDC separates **Ingest** (capturing DB changes) from **Fanout** (pushing SSE/Web
   - Auto-generated MCP server (`describe_schema`, `query`, `run_command`, HTTP + stdio) + Rails mountable adapter (`SchemaImporter`, `CurrentUserBridge`, `RubyCommand`).
 - **Phase 3: Standalone CQRS, Auth/WIF, Migrations & CDC** *(Completed)*
   - Block-arg `CommandDSL` + `SECURITY DEFINER` stored procedure compiler & declarative `CommandSyncer` (`db sync`), Forward-only `Migrator` (`db migrate`).
-  - `Principal` + Inbound OIDC/WIF (`TrustPolicy`, `OIDCVerifier`, `BearerTokenAuthenticator`, separate-approver confirmation) + Outbound WIF (`IamTokenProvider` for AWS/GCP/Azure).
+  - `Principal` + Inbound OIDC/WIF (`TrustPolicy`, `OIDCVerifier`, `BearerTokenAuthenticator`, separate-approver confirmation) + Outbound WIF (`IamTokenProvider` for AWS / Google Cloud / Azure).
   - `EMIT CHANGES` Live Query + `pg_notify` / `pg_logical` (`pgoutput` binary decoder) + `InMemoryBroker` + Rack SSE.
 - **Phase 4: Generator, Terraform & Typegen** *(Completed)*
-  - `sqlql new` & `sqlql g deploy` (local `compose.yml` + reusable Terraform modules for `aws`, `gcp`, `azure`, `cloudflare`).
+  - `sqlql new` & `sqlql g deploy` (local `compose.yml` + reusable Terraform modules for `aws`, `google_cloud`, `azure`, `cloudflare`).
   - SQL + Schema type inference (`Core::TypeInferrer`) for TypeScript & Ruby RBS.
 - **Phase 5: Spinel Native Target** *(Completed)*
   - Verified all 13 `lib/sqlql/core/` files directly with `matz/spinel` (`rubocop-spinelable` 0 offenses, `spinel-diff: same`).

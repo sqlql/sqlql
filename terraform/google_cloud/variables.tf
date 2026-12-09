@@ -1,17 +1,17 @@
 variable "app_name" {
   type        = string
-  description = "Application name prefix for GCP resources"
+  description = "Application name prefix for Google Cloud resources"
 }
 
 variable "project_id" {
   type        = string
-  description = "GCP Project ID"
+  description = "Google Cloud Project ID"
 }
 
 variable "region" {
   type        = string
   default     = "asia-northeast1"
-  description = "GCP region"
+  description = "Google Cloud region"
 }
 
 variable "container_image" {

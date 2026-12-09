@@ -101,7 +101,7 @@ CRuby アダプタ、Addon / Standalone 共通の Command 基盤、および AI 
 SQLQL では WIF が **Inbound** と **Outbound** の両方で強く活きる。
 
 1. **Inbound WIF（静的 API キーなしで CI / バッチ / AI エージェントから叩く）**
-   - GitHub Actions・GCP（Cloud Run / GKE）・AWS・Kubernetes（ServiceAccount / SPIFFE）の OIDC JWT を `Authorization: Bearer` で受け取る。
+   - GitHub Actions・Google Cloud（Cloud Run / GKE）・AWS・Kubernetes（ServiceAccount / SPIFFE）の OIDC JWT を `Authorization: Bearer` で受け取る。
    - **Adapter (`Adapters::Auth::OIDCVerifier`)**: JWKS キャッシュ＋署名・`exp`・`nbf`・`iss`・`aud` を検証し、`VerifiedClaims` を返す。
    - **Core (`Core::TrustPolicy` / `Core::TrustRule` — Spinelable)**: `issuer` / `audience` / クレーム一致条件（`repository`, `ref`, `email`, `sub` 等）から決定的に `Principal` を構築する。
    - これにより **人間向け OIDC とワークロード向け WIF を同一の抽象で統一** できる。
@@ -109,7 +109,7 @@ SQLQL では WIF が **Inbound** と **Outbound** の両方で強く活きる。
 2. **Outbound WIF（SQLQL → PostgreSQL のパスワードレス接続）**
    - Managed Cloud での DB パスワード管理を排除する：
      - **AWS RDS / Aurora**: IAM DB Authentication（IRSA / ECS Task Role / Pod Identity → 15 分短命トークン）
-     - **GCP Cloud SQL**: Workload Identity + Cloud SQL IAM Auth（OAuth2 トークン / Auth Proxy）
+     - **Google Cloud SQL**: Workload Identity + Cloud SQL IAM Auth（OAuth2 トークン / Auth Proxy）
      - **Azure Flexible Server**: Managed Identity / Entra ID WIF（`ossrdbms-aad` トークン）
    - `Adapters::Pg::Executor` の `connection_factory` に `token_provider`（期限前リフレッシュ付き）を差し込むだけで対応可能。Phase 4 の Terraform 生成でも固定 DB パスワードレス構成をデフォルトにできる。
 

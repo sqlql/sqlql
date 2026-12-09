@@ -5,7 +5,7 @@ module SQLQL
     module CDC
       # In-process Pub/Sub fanout broker decoupling CDC ingest (PgNotify / PgLogical)
       # from live query subscribers. Matches the interface for external brokers
-      # (Redis/Valkey, NATS, GCP Pub/Sub, Cloudflare Durable Objects).
+      # (Redis/Valkey, NATS, Google Cloud Pub/Sub, Cloudflare Durable Objects).
       class InMemoryBroker
         def initialize
           @subscribers = {}

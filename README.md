@@ -12,8 +12,8 @@ SQLQL uses SQL itself as the API query language—wrapping client queries in AST
    - **CQRS `CommandDSL` & Declarative `db sync`**: Block-argument Ruby DSL (zero `instance_eval`) compiling to `SECURITY DEFINER` PostgreSQL functions with locked `search_path`, `REVOKE FROM PUBLIC`, `GRANT EXECUTE`, and `P0001`–`P0099` domain error passthrough.
    - **Forward-only Migrations (`db migrate`)**: Plain PostgreSQL `.sql` files with SHA-256 checksum verification, transactional DDL (`-- sqlql:no-transaction` for `CONCURRENTLY`), and `schema.sql` snapshots.
    - **Live Query (`EMIT CHANGES`)**: Tenant-isolated Server-Sent Events (SSE) backed by `pg_notify` or `pg_logical` (`pgoutput` binary decoder) + pluggable fanout broker.
-   - **Zero-secret Auth & WIF**: `Core::Principal` + `TrustPolicy` with Inbound OIDC/WIF (`OIDCVerifier` JWKS RS256/ES256, GitHub Actions / GCP / K8s) and Outbound WIF passwordless DB auth (AWS RDS SigV4, GCP Cloud SQL IAM, Azure Entra ID).
-   - **Typed Clients & Multi-Cloud Terraform**: TypeScript / RBS type inference (`Core::TypeInferrer`) and reusable Terraform modules for `aws`, `gcp`, `azure`, and `cloudflare` (`sqlql g deploy`).
+   - **Zero-secret Auth & WIF**: `Core::Principal` + `TrustPolicy` with Inbound OIDC/WIF (`OIDCVerifier` JWKS RS256/ES256, GitHub Actions / Google Cloud / K8s) and Outbound WIF passwordless DB auth (AWS RDS SigV4, Google Cloud SQL IAM, Azure Entra ID).
+   - **Typed Clients & Multi-Cloud Terraform**: TypeScript / RBS type inference (`Core::TypeInferrer`) and reusable Terraform modules for `aws`, `google_cloud`, `azure`, and `cloudflare` (`sqlql g deploy`).
    - **Spinel Native Target**: `lib/sqlql/core/` compiles cleanly with [`matz/spinel`](https://github.com/matz/spinel) (`spinel diff: same`) and links `libpq` directly via `lib/sqlql/adapters/spinel_ffi/libpq.rb`.
 
 2. **Addon / Mountable Mode (`SQLQL::Adapters::Rails::Mount`)**

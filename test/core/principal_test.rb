@@ -4,7 +4,7 @@ require_relative "../test_helper"
 require "sqlql/adapters/pg_query/parser"
 
 class CorePrincipalAndTrustPolicyTest < Test::Unit::TestCase
-  def test_trust_policy_resolves_github_actions_and_gcp_wif_claims_to_principal
+  def test_trust_policy_resolves_github_actions_and_google_cloud_wif_claims_to_principal
     policy = SQLQL::Core::TrustPolicy.new(
       rules: [
         SQLQL::Core::TrustRule.new(
@@ -23,7 +23,7 @@ class CorePrincipalAndTrustPolicyTest < Test::Unit::TestCase
           match: { "email" => "cs-agent@acme.iam.gserviceaccount.com", "email_verified" => true },
           role: "support",
           actor_claim: "email",
-          actor_prefix: "wif:gcp:",
+          actor_prefix: "wif:google_cloud:",
           context_claims: { tenant_id: "tenant_id" },
           acting_for_claim: "acting_for",
           auth_method: :wif
@@ -59,8 +59,8 @@ class CorePrincipalAndTrustPolicyTest < Test::Unit::TestCase
     )
     assert_nil(policy.resolve(wrong_branch))
 
-    # GCP agent with array audience and acting_for
-    gcp_claims = SQLQL::Core::VerifiedClaims.new(
+    # Google Cloud agent with array audience and acting_for
+    gc_claims = SQLQL::Core::VerifiedClaims.new(
       issuer: "https://accounts.google.com",
       subject: "12345",
       audience: ["https://other.example.com", "https://sqlql.example.com"],
@@ -71,11 +71,11 @@ class CorePrincipalAndTrustPolicyTest < Test::Unit::TestCase
         "acting_for" => "user:42"
       }
     )
-    gcp_principal = policy.resolve(gcp_claims)
-    assert_equal("wif:gcp:cs-agent@acme.iam.gserviceaccount.com", gcp_principal.actor)
-    assert_equal("support", gcp_principal.role)
-    assert_equal({ tenant_id: 7 }, gcp_principal.context)
-    assert_equal("user:42", gcp_principal.acting_for)
+    gc_principal = policy.resolve(gc_claims)
+    assert_equal("wif:google_cloud:cs-agent@acme.iam.gserviceaccount.com", gc_principal.actor)
+    assert_equal("support", gc_principal.role)
+    assert_equal({ tenant_id: 7 }, gc_principal.context)
+    assert_equal("user:42", gc_principal.acting_for)
   end
 
   def test_separate_approver_confirmation_prevents_agent_self_approval
