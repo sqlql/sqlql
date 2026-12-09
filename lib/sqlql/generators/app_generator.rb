@@ -26,11 +26,13 @@ module SQLQL
         created
       end
 
-      private
+      attr_reader :app_name
 
       def db_name
         @app_name.tr("-", "_").downcase
       end
+
+      private
 
       def files
         {
@@ -42,7 +44,7 @@ module SQLQL
             gem "sqlql"
             gem "pg", "~> 1.5"
             gem "pg_query", "~> 6.0"
-            gem "puma", "~> 6.4"
+            gem "puma", ">= 6.4"
             gem "rack", "~> 3.0"
           RUBY
           "compose.yml" => <<~YAML,

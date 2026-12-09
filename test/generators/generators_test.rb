@@ -21,6 +21,15 @@ class GeneratorsAndCliTest < Test::Unit::TestCase
       assert_true(File.exist?(File.join(dir, "my_blog", "app.rb")))
       assert_true(File.exist?(File.join(dir, "my_blog", "config.ru")))
 
+      gemfile = File.read(File.join(dir, "my_blog", "Gemfile"))
+      assert_includes(gemfile, 'gem "puma", ">= 6.4"')
+
+      assert_includes(out.string, "Next steps:")
+      assert_includes(out.string, "cd my_blog")
+      assert_includes(out.string, "sqlql db migrate")
+      assert_includes(out.string, "sqlql db sync")
+      assert_includes(out.string, "SQLQL_DEV_TOKEN=dev-secret bundle exec puma")
+
       roles_sql = File.read(File.join(dir, "my_blog", "db/init/00_roles.sql"))
       assert_includes(roles_sql, "GRANT USAGE ON SCHEMA public, app TO sqlql_reader, sqlql_app, sqlql_writer;")
 

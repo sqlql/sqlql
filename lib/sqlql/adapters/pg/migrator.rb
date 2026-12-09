@@ -18,6 +18,7 @@ module SQLQL
 
         FILENAME_PATTERN = /\A(\d+)_(.+)\.sql\z/
         NO_TX_DIRECTIVE = /^\s*--\s*sqlql:no-transaction\b/i
+        PG_RESTRICT_LINE = /^\\(?:un)?restrict\b[^\n]*\n(?:[ \t]*\n)?/
 
         class MigrationFile
           attr_reader :version, :name, :filename, :path, :sql, :checksum
@@ -155,7 +156,7 @@ module SQLQL
           )
         end
 
-        def dump_schema(output_path:, database_url:, runner: nil)
+        def dump_schema(output_path:, database_url:, runner: nil, normalize: true)
           cmd = ["pg_dump", "--schema-only", "--no-owner", "--no-privileges", database_url]
           schema_sql = if runner
             runner.call(cmd)
@@ -166,12 +167,18 @@ module SQLQL
             stdout
           end
 
+          schema_sql = normalize_schema_dump(schema_sql) if normalize
+
           FileUtils.mkdir_p(File.dirname(output_path))
           File.write(output_path, schema_sql)
           output_path
         end
 
         private
+
+        def normalize_schema_dump(sql)
+          sql.gsub(PG_RESTRICT_LINE, "")
+        end
 
         def qualified_tracking_table
           %("#{@tracking_schema}"."#{@tracking_table}")

@@ -114,4 +114,32 @@ class PgMigratorTest < Test::Unit::TestCase
       assert_equal("CREATE TABLE public.posts (id bigint);\n", File.read(schema_out))
     end
   end
+
+  def test_dump_schema_normalizes_pg18_restrict_tokens_by_default
+    Dir.mktmpdir do |dir|
+      conn = FakeMigratorConnection.new
+      migrator = SQLQL::Adapters::Pg::Migrator.new(connection: conn, migrations_dir: dir)
+      raw_dump = <<~SQL
+        -- PostgreSQL database dump
+
+        \\restrict mNBJBa6sRandomToken12345
+
+        CREATE TABLE public.posts (id bigint);
+
+        \\unrestrict mNBJBa6sRandomToken12345
+      SQL
+
+      normalized_path = File.join(dir, "schema_normalized.sql")
+      migrator.dump_schema(output_path: normalized_path, database_url: "postgres://localhost/app", runner: ->(_c) { raw_dump })
+      normalized = File.read(normalized_path)
+      assert_not_includes(normalized, "\\restrict")
+      assert_not_includes(normalized, "\\unrestrict")
+      assert_includes(normalized, "CREATE TABLE public.posts (id bigint);")
+
+      raw_path = File.join(dir, "schema_raw.sql")
+      migrator.dump_schema(output_path: raw_path, database_url: "postgres://localhost/app", runner: ->(_c) { raw_dump }, normalize: false)
+      assert_includes(File.read(raw_path), "\\restrict mNBJBa6sRandomToken12345")
+      assert_includes(File.read(raw_path), "\\unrestrict mNBJBa6sRandomToken12345")
+    end
+  end
 end

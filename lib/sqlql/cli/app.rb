@@ -85,8 +85,17 @@ module SQLQL
         app_name = rest.shift
         raise ArgumentError, "app name is required (usage: sqlql new <app_name>)" if app_name.nil? || app_name.empty?
 
-        files = Generators::AppGenerator.new(app_name: app_name, target_dir: target_dir).generate
+        generator = Generators::AppGenerator.new(app_name: app_name, target_dir: target_dir)
+        files = generator.generate
         files.each { |f| @stdout.puts("create  #{f}") }
+        @stdout.puts("")
+        @stdout.puts("Next steps:")
+        @stdout.puts("  cd #{generator.app_name}")
+        @stdout.puts("  bundle install")
+        @stdout.puts("  docker compose up -d")
+        @stdout.puts("  sqlql db migrate --url=\"postgres://sqlql_migrator:sqlql_dev_password@localhost:5432/#{generator.db_name}\" --dump-schema=db/schema.sql")
+        @stdout.puts("  sqlql db sync --url=\"postgres://sqlql_migrator:sqlql_dev_password@localhost:5432/#{generator.db_name}\" --owner=sqlql_writer --app-role=sqlql_app")
+        @stdout.puts("  SQLQL_DEV_TOKEN=dev-secret bundle exec puma")
         0
       end
 
