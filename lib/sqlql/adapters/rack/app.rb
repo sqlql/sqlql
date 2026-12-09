@@ -1,0 +1,305 @@
+# frozen_string_literal: true
+
+require "json"
+require "securerandom"
+require_relative "../../core/engine"
+require_relative "../../core/live_query"
+require_relative "sse"
+
+module SQLQL
+  module Adapters
+    module Rack
+      # Thin Rack 3 compatible HTTP adapter delegating to SQLQL::Core::Engine.
+      # Endpoints:
+      #   POST <path>                 - Execute a SQLQL Query
+      #   POST <path>/commands/<name> - Execute a registered SQLQL Command
+      class App
+        CONTENT_TYPE_JSON = "application/json; charset=utf-8"
+
+        def initialize(
+          engine:,
+          path: "/sqlql",
+          authenticator: nil,
+          default_role: nil,
+          allow_anonymous: false,
+          allowed_origins: nil,
+          max_response_bytes: nil,
+          request_id_generator: nil,
+          live_query_manager: nil,
+          sse_max_events: nil
+        )
+          @engine = engine
+          @path = normalize_path(path)
+          @commands_prefix = @path == "/" ? "/commands/" : "#{@path}/commands/"
+          @authenticator = authenticator
+          @default_role = default_role
+          @allow_anonymous = allow_anonymous
+          @allowed_origins = allowed_origins
+          @max_response_bytes = max_response_bytes
+          @request_id_generator = request_id_generator || -> { SecureRandom.uuid }
+          @live_query_manager = live_query_manager
+          @sse_max_events = sse_max_events
+        end
+
+        def call(env)
+          request_id = extract_request_id(env)
+          req_path = normalize_path(env["PATH_INFO"].to_s)
+          method = env["REQUEST_METHOD"].to_s.upcase
+
+          if !origin_allowed?(env)
+            return json_error(403, "origin not allowed", request_id)
+          end
+
+          if req_path == @path
+            return method_not_allowed(request_id) unless method == "POST"
+
+            handle_query(env, request_id)
+          elsif req_path.start_with?(@commands_prefix) && req_path.length > @commands_prefix.length
+            return method_not_allowed(request_id) unless method == "POST"
+
+            command_name = req_path.delete_prefix(@commands_prefix)
+            return json_error(404, "not found", request_id) if command_name.include?("/")
+
+            handle_command(env, command_name, request_id)
+          else
+            json_error(404, "not found", request_id)
+          end
+        end
+
+        private
+
+        def handle_query(env, request_id)
+          auth = authenticate(env)
+          return json_error(401, "unauthorized", request_id) if auth.nil?
+
+          parsed = parse_query_body(env)
+          return json_error(400, parsed[:error], request_id) if parsed[:error]
+
+          request = Core::QueryRequest.new(
+            sql: parsed[:sql],
+            context: auth[:context],
+            role: auth[:role],
+            actor: auth[:actor],
+            acting_for: auth[:acting_for],
+            why: parsed[:why],
+            request_id: request_id
+          )
+
+          if !@live_query_manager.nil? && Core::LiveQueryParser.parse(request.sql).live?
+            return SSE.stream_response(
+              live_query_manager: @live_query_manager,
+              request: request,
+              request_id: request_id,
+              max_events: @sse_max_events
+            )
+          end
+
+          response = @engine.execute_query(request)
+          if response.ok?
+            json_ok(200, response.rows, request_id)
+          else
+            json_error(response.status, response.error, request_id)
+          end
+        end
+
+        def handle_command(env, command_name, request_id)
+          auth = authenticate(env)
+          return json_error(401, "unauthorized", request_id) if auth.nil?
+
+          parsed = parse_command_body(env)
+          return json_error(400, parsed[:error], request_id) if parsed[:error]
+
+          request = Core::CommandRequest.new(
+            name: command_name,
+            args: parsed[:args],
+            context: auth[:context],
+            role: auth[:role],
+            actor: auth[:actor],
+            acting_for: auth[:acting_for],
+            why: parsed[:why],
+            request_id: request_id,
+            confirmation_token: parsed[:confirmation_token]
+          )
+
+          response = @engine.execute_command(request)
+          if response.ok?
+            json_ok(200, { "result" => response.result }, request_id)
+          elsif response.confirmation_required?
+            payload = {
+              "confirmation_required" => true,
+              "confirmation_token" => response.confirmation_token,
+              "preview" => response.preview
+            }
+            json_ok(202, payload, request_id)
+          else
+            json_error(response.status, response.error, request_id)
+          end
+        end
+
+        def authenticate(env)
+          if @authenticator.nil?
+            return { context: {}, role: @default_role, actor: nil, acting_for: nil }
+          end
+
+          raw_header = env["HTTP_AUTHORIZATION"]
+          if (raw_header.nil? || raw_header.strip.empty?) && @allow_anonymous
+            anon = Core::Principal.anonymous(role: @default_role || "anonymous")
+            return principal_to_auth_hash(anon)
+          end
+
+          token = extract_bearer_token(raw_header)
+          return nil if token.nil?
+
+          arity = if @authenticator.respond_to?(:arity)
+            @authenticator.arity
+          else
+            @authenticator.method(:call).arity
+          end
+          result = if arity == 1
+            @authenticator.call(token)
+          else
+            @authenticator.call(token, env)
+          end
+
+          if result.is_a?(Core::Principal)
+            return principal_to_auth_hash(result)
+          end
+
+          return nil unless result.is_a?(Hash)
+
+          {
+            context: result[:context] || result["context"] || {},
+            role: result.key?(:role) ? result[:role] : result["role"],
+            actor: result.key?(:actor) ? result[:actor] : result["actor"],
+            acting_for: result.key?(:acting_for) ? result[:acting_for] : result["acting_for"]
+          }
+        end
+
+        def principal_to_auth_hash(principal)
+          {
+            context: principal.context,
+            role: principal.role,
+            actor: principal.actor,
+            acting_for: principal.acting_for
+          }
+        end
+
+        def origin_allowed?(env)
+          return true if @allowed_origins.nil?
+
+          origin = env["HTTP_ORIGIN"]
+          return true if origin.nil? || origin.empty?
+
+          @allowed_origins.include?(origin)
+        end
+
+        def extract_bearer_token(header)
+          return nil if header.nil?
+
+          match = /\ABearer\s+(\S+)\z/i.match(header.strip)
+          match ? match[1] : nil
+        end
+
+        def parse_query_body(env)
+          raw_body = read_body(env)
+          header_why = extract_why_header(env)
+          content_type = env["CONTENT_TYPE"].to_s.downcase
+
+          if content_type.include?("application/json")
+            payload = parse_json_object(raw_body)
+            return { error: "invalid JSON body" } if payload.nil?
+
+            sql = payload["sql"]
+            why = header_why || non_empty_string(payload["why"])
+            { sql: sql, why: why }
+          else
+            { sql: raw_body, why: header_why }
+          end
+        end
+
+        def parse_command_body(env)
+          raw_body = read_body(env)
+          header_why = extract_why_header(env)
+
+          payload = if raw_body.strip.empty?
+            {}
+          else
+            parse_json_object(raw_body)
+          end
+          return { error: "invalid JSON body" } if payload.nil?
+
+          args = payload.key?("args") ? payload["args"] : {}
+          why = header_why || non_empty_string(payload["why"])
+          confirmation_token = non_empty_string(payload["confirmation_token"])
+
+          { args: args, why: why, confirmation_token: confirmation_token }
+        end
+
+        def parse_json_object(raw_body)
+          parsed = JSON.parse(raw_body)
+          parsed.is_a?(Hash) ? parsed : nil
+        rescue JSON::ParserError
+          nil
+        end
+
+        def read_body(env)
+          input = env["rack.input"]
+          return "" if input.nil?
+
+          input.rewind if input.respond_to?(:rewind)
+          input.read.to_s
+        end
+
+        def extract_why_header(env)
+          non_empty_string(env["HTTP_X_SQLQL_WHY"])
+        end
+
+        def extract_request_id(env)
+          non_empty_string(env["HTTP_X_REQUEST_ID"]) || @request_id_generator.call
+        end
+
+        def non_empty_string(value)
+          return nil unless value.is_a?(String)
+
+          stripped = value.strip
+          stripped.empty? ? nil : stripped
+        end
+
+        def normalize_path(path)
+          stripped = path.to_s.chomp("/")
+          stripped.empty? ? "/" : stripped
+        end
+
+        def json_ok(status, payload, request_id)
+          body = JSON.generate(payload)
+          if @max_response_bytes && body.bytesize > @max_response_bytes
+            return json_error(
+              413,
+              "response size limit exceeded (max_response_bytes=#{@max_response_bytes})",
+              request_id
+            )
+          end
+
+          [status, base_headers(request_id), [body]]
+        end
+
+        def json_error(status, message, request_id, extra_headers: {})
+          headers = base_headers(request_id).merge(extra_headers)
+          body = JSON.generate({ "error" => message })
+          [status, headers, [body]]
+        end
+
+        def method_not_allowed(request_id)
+          json_error(405, "method not allowed", request_id, extra_headers: { "allow" => "POST" })
+        end
+
+        def base_headers(request_id)
+          {
+            "content-type" => CONTENT_TYPE_JSON,
+            "x-request-id" => request_id
+          }
+        end
+      end
+    end
+  end
+end

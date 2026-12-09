@@ -1,0 +1,197 @@
+# frozen_string_literal: true
+
+require "json"
+require "pg"
+require "uri"
+require_relative "../../core/command"
+
+module SQLQL
+  module Adapters
+    module Pg
+      # PostgreSQL executor adapter supporting separate read_url / write_url
+      # endpoints (with single-URL fallback), transaction-scoped statement_timeout
+      # (PgBouncer / RDS Proxy friendly), JSON_AGG parsing, and PG::Error sanitization.
+      class Executor
+        IDENTIFIER_PATTERN = /\A[a-zA-Z_][a-zA-Z0-9_]*\z/
+
+        attr_reader :read_url, :write_url, :statement_timeout_ms
+
+        def initialize(
+          url: nil,
+          read_url: nil,
+          write_url: nil,
+          connection: nil,
+          read_connection: nil,
+          write_connection: nil,
+          password_provider: nil,
+          read_password_provider: nil,
+          write_password_provider: nil,
+          statement_timeout_ms: 5000,
+          read_only: true,
+          connection_factory: nil
+        )
+          @read_url = read_url || url
+          @write_url = write_url || url || read_url
+          @external_read_connection = read_connection || connection
+          @external_write_connection = write_connection || connection || read_connection
+          @read_password_provider = read_password_provider || password_provider
+          @write_password_provider = write_password_provider || password_provider || read_password_provider
+
+          if @external_read_connection.nil? && @read_url.nil? && @external_write_connection.nil? && @write_url.nil?
+            raise ArgumentError, "url, read_url/write_url, or connection is required"
+          end
+
+          unless statement_timeout_ms.nil? || (statement_timeout_ms.is_a?(Integer) && statement_timeout_ms > 0)
+            raise ArgumentError, "statement_timeout_ms must be nil or a positive Integer"
+          end
+
+          @statement_timeout_ms = statement_timeout_ms
+          @read_only = read_only
+          @connection_factory = connection_factory || ->(conn_url) { ::PG.connect(conn_url) }
+          @owned_read_connection = nil
+          @owned_write_connection = nil
+          @mutex = Mutex.new
+        end
+
+        def execute(sql)
+          conn = obtain_read_connection
+          result = conn.transaction do |tx|
+            tx.exec("SET TRANSACTION READ ONLY") if @read_only
+            apply_statement_timeout(tx)
+            tx.exec(sql)
+          end
+
+          parse_json_agg_result(result)
+        rescue ::PG::QueryCanceled
+          raise Core::ExecutionError, "query timed out"
+        rescue ::PG::Error
+          raise Core::ExecutionError, "database execution error"
+        rescue JSON::ParserError
+          raise Core::ExecutionError, "invalid query result payload"
+        end
+
+        def execute_procedure(schema:, function_name:, params: [], correlation_comment: nil)
+          schema_str = schema.to_s
+          func_str = function_name.to_s
+          validate_identifier!(schema_str, "schema")
+          validate_identifier!(func_str, "function_name")
+
+          placeholders = (1..params.length).map { |i| "$#{i}" }.join(", ")
+          prefix = if correlation_comment.nil? || correlation_comment.empty?
+            ""
+          else
+            "#{correlation_comment} "
+          end
+          sql = %(#{prefix}SELECT * FROM "#{schema_str}"."#{func_str}"(#{placeholders}))
+
+          conn = obtain_write_connection
+          result = conn.transaction do |tx|
+            apply_statement_timeout(tx)
+            tx.exec_params(sql, params)
+          end
+
+          result.to_a
+        rescue ::PG::QueryCanceled
+          raise Core::ExecutionError, "command timed out"
+        rescue ::PG::Error => e
+          domain_message = extract_domain_error_message(e)
+          raise Core::CommandInputError, domain_message unless domain_message.nil?
+
+          raise Core::ExecutionError, "database execution error"
+        end
+
+        def close
+          @mutex.synchronize do
+            closed = []
+            [@owned_read_connection, @owned_write_connection].each do |conn|
+              next if conn.nil? || closed.include?(conn)
+
+              conn.close
+              closed << conn
+            end
+            @owned_read_connection = nil
+            @owned_write_connection = nil
+          end
+        end
+
+        private
+
+        def obtain_read_connection
+          return @external_read_connection unless @external_read_connection.nil?
+
+          @mutex.synchronize do
+            @owned_read_connection ||= @connection_factory.call(resolve_url(@read_url, @read_password_provider))
+            if shared_url? && @owned_write_connection.nil?
+              @owned_write_connection = @owned_read_connection
+            end
+            @owned_read_connection
+          end
+        end
+
+        def obtain_write_connection
+          return @external_write_connection unless @external_write_connection.nil?
+
+          @mutex.synchronize do
+            if shared_url? && !@owned_read_connection.nil?
+              @owned_write_connection ||= @owned_read_connection
+            else
+              @owned_write_connection ||= @connection_factory.call(resolve_url(@write_url, @write_password_provider))
+            end
+            @owned_write_connection
+          end
+        end
+
+        def resolve_url(base_url, password_provider)
+          return base_url if password_provider.nil? || base_url.nil?
+
+          token = password_provider.respond_to?(:token) ? password_provider.token : password_provider.call
+          uri = URI.parse(base_url)
+          uri.password = URI.encode_www_form_component(token.to_s)
+          uri.to_s
+        end
+
+        def shared_url?
+          !@read_url.nil? && @read_url == @write_url && @read_password_provider == @write_password_provider
+        end
+
+        def apply_statement_timeout(tx)
+          return if @statement_timeout_ms.nil?
+
+          tx.exec("SET LOCAL statement_timeout = '#{@statement_timeout_ms}ms'")
+        end
+
+        def parse_json_agg_result(result)
+          return [] if result.ntuples == 0
+
+          raw = result.getvalue(0, 0)
+          return [] if raw.nil?
+          return raw if raw.is_a?(Array)
+
+          parsed = JSON.parse(raw)
+          parsed.is_a?(Array) ? parsed : [parsed]
+        end
+
+        def validate_identifier!(value, label)
+          unless IDENTIFIER_PATTERN.match?(value)
+            raise ArgumentError, "invalid #{label}: #{value}"
+          end
+        end
+
+        # Pass through user-defined PL/pgSQL domain errors (SQLSTATE P0001..P0099)
+        # raised by CommandDSL `guard` blocks as safe CommandInputError messages.
+        def extract_domain_error_message(pg_error)
+          result = pg_error.respond_to?(:result) ? pg_error.result : nil
+          return nil if result.nil? || !result.respond_to?(:error_field)
+
+          sqlstate = result.error_field(::PG::PG_DIAG_SQLSTATE)
+          return nil unless sqlstate.is_a?(String) && /\AP00[0-9]{2}\z/.match?(sqlstate)
+
+          primary = result.error_field(::PG::PG_DIAG_MESSAGE_PRIMARY)
+          return primary unless primary.nil? || primary.strip.empty?
+
+          "command validation failed"
+        end
+      end
+    end
+  end
+end

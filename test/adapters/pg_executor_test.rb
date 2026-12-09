@@ -1,0 +1,234 @@
+# frozen_string_literal: true
+
+require_relative "../test_helper"
+require "pg"
+require "sqlql/adapters/pg/executor"
+
+class PgExecutorTest < Test::Unit::TestCase
+  class FakeResult
+    def initialize(rows: [], scalar: nil, ntuples: nil)
+      @rows = rows
+      @scalar = scalar
+      @ntuples = ntuples.nil? ? (rows.empty? ? (scalar.nil? ? 1 : 1) : rows.length) : ntuples
+    end
+
+    def ntuples
+      @ntuples
+    end
+
+    def getvalue(_tuple, _field)
+      @scalar
+    end
+
+    def to_a
+      @rows
+    end
+  end
+
+  class FakeConnection
+    attr_reader :url, :executed, :exec_params_calls, :closed
+
+    def initialize(url:, query_result: nil, proc_result: nil, error: nil)
+      @url = url
+      @query_result = query_result || FakeResult.new(scalar: nil)
+      @proc_result = proc_result || FakeResult.new(rows: [])
+      @error = error
+      @executed = []
+      @exec_params_calls = []
+      @closed = false
+    end
+
+    def transaction
+      @executed << "BEGIN"
+      res = yield self
+      @executed << "COMMIT"
+      res
+    end
+
+    def exec(sql)
+      @executed << sql
+      if @error && !sql.start_with?("SET ")
+        raise @error
+      end
+
+      @query_result
+    end
+
+    def exec_params(sql, params)
+      @exec_params_calls << { sql: sql, params: params }
+      raise @error if @error
+
+      @proc_result
+    end
+
+    def close
+      @closed = true
+    end
+  end
+
+  def test_executes_query_with_statement_timeout_read_only_and_parses_json_agg
+    conns = {}
+    factory = lambda do |url|
+      conns[url] = FakeConnection.new(
+        url: url,
+        query_result: FakeResult.new(scalar: '[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]')
+      )
+    end
+
+    executor = SQLQL::Adapters::Pg::Executor.new(
+      read_url: "postgres://reader/app",
+      write_url: "postgres://writer/app",
+      statement_timeout_ms: 3000,
+      connection_factory: factory
+    )
+
+    rows = executor.execute("SELECT JSON_AGG(t) FROM (SELECT id, name FROM users) t")
+    assert_equal([{ "id" => 1, "name" => "Alice" }, { "id" => 2, "name" => "Bob" }], rows)
+    assert_equal(["postgres://reader/app"], conns.keys)
+
+    read_conn = conns["postgres://reader/app"]
+    assert_includes(read_conn.executed, "SET TRANSACTION READ ONLY")
+    assert_includes(read_conn.executed, "SET LOCAL statement_timeout = '3000ms'")
+    assert_includes(read_conn.executed, "SELECT JSON_AGG(t) FROM (SELECT id, name FROM users) t")
+
+    executor.close
+    assert_true(read_conn.closed)
+  end
+
+  def test_json_agg_null_returns_empty_array
+    conn = FakeConnection.new(url: "postgres://single/app", query_result: FakeResult.new(scalar: nil))
+    executor = SQLQL::Adapters::Pg::Executor.new(
+      url: "postgres://single/app",
+      connection_factory: ->(_url) { conn }
+    )
+
+    assert_equal([], executor.execute("SELECT JSON_AGG(t) FROM (SELECT id FROM users WHERE false) t"))
+  end
+
+  def test_separates_read_url_and_write_url_and_supports_single_url_fallback
+    conns = {}
+    factory = lambda do |url|
+      conns[url] = FakeConnection.new(
+        url: url,
+        query_result: FakeResult.new(scalar: '[{"id":1}]'),
+        proc_result: FakeResult.new(rows: [{ "status" => "cancelled" }])
+      )
+    end
+
+    # Split read/write URLs
+    split_exec = SQLQL::Adapters::Pg::Executor.new(
+      read_url: "postgres://aurora-reader/app",
+      write_url: "postgres://aurora-writer/app",
+      statement_timeout_ms: 2500,
+      connection_factory: factory
+    )
+
+    assert_equal([{ "id" => 1 }], split_exec.execute("SELECT JSON_AGG(t) FROM (SELECT 1) t"))
+    proc_res = split_exec.execute_procedure(
+      schema: "app",
+      function_name: "cancel_order",
+      params: [101, "user_request"],
+      correlation_comment: "/* sqlql_req=req-1 */"
+    )
+    assert_equal([{ "status" => "cancelled" }], proc_res)
+    assert_equal(["postgres://aurora-reader/app", "postgres://aurora-writer/app"], conns.keys.sort)
+
+    write_conn = conns["postgres://aurora-writer/app"]
+    assert_includes(write_conn.executed, "SET LOCAL statement_timeout = '2500ms'")
+    assert_not_includes(write_conn.executed, "SET TRANSACTION READ ONLY")
+    call = write_conn.exec_params_calls.first
+    assert_equal('/* sqlql_req=req-1 */ SELECT * FROM "app"."cancel_order"($1, $2)', call[:sql])
+    assert_equal([101, "user_request"], call[:params])
+
+    # Single URL fallback shares one connection
+    single_conns = []
+    single_exec = SQLQL::Adapters::Pg::Executor.new(
+      url: "postgres://localhost/dev",
+      connection_factory: lambda do |url|
+        c = FakeConnection.new(
+          url: url,
+          query_result: FakeResult.new(scalar: "[]"),
+          proc_result: FakeResult.new(rows: [{ "ok" => "t" }])
+        )
+        single_conns << c
+        c
+      end
+    )
+    single_exec.execute("SELECT JSON_AGG(t) FROM (SELECT 1) t")
+    single_exec.execute_procedure(schema: "public", function_name: "ping", params: [])
+    assert_equal(1, single_conns.length)
+  end
+
+  def test_sanitizes_pg_errors_into_core_execution_error
+    pg_error = PG::UndefinedTable.new('ERROR: relation "secret_internal_tokens" does not exist')
+    conn = FakeConnection.new(url: "postgres://reader/app", error: pg_error)
+    executor = SQLQL::Adapters::Pg::Executor.new(
+      read_url: "postgres://reader/app",
+      connection_factory: ->(_url) { conn }
+    )
+
+    err = assert_raise(SQLQL::Core::ExecutionError) do
+      executor.execute("SELECT JSON_AGG(t) FROM (SELECT 1) t")
+    end
+    assert_equal("database execution error", err.message)
+    assert_no_match(/secret_internal_tokens/, err.message)
+
+    timeout_err = PG::QueryCanceled.new("ERROR: canceling statement due to statement timeout")
+    timeout_conn = FakeConnection.new(url: "postgres://reader/app", error: timeout_err)
+    timeout_exec = SQLQL::Adapters::Pg::Executor.new(
+      read_url: "postgres://reader/app",
+      connection_factory: ->(_url) { timeout_conn }
+    )
+
+    terr = assert_raise(SQLQL::Core::ExecutionError) do
+      timeout_exec.execute("SELECT JSON_AGG(t) FROM (SELECT 1) t")
+    end
+    assert_equal("query timed out", terr.message)
+
+    conn_bad_exec = SQLQL::Adapters::Pg::Executor.new(
+      read_url: "postgres://user:supersecret@db.internal/app",
+      connection_factory: ->(_url) { raise PG::ConnectionBad, "could not connect to db.internal with password supersecret" }
+    )
+    cerr = assert_raise(SQLQL::Core::ExecutionError) do
+      conn_bad_exec.execute("SELECT JSON_AGG(t) FROM (SELECT 1) t")
+    end
+    assert_equal("database execution error", cerr.message)
+    assert_no_match(/supersecret/, cerr.message)
+  end
+
+  def test_execute_procedure_rejects_unsafe_identifiers
+    conn = FakeConnection.new(url: "postgres://writer/app")
+    executor = SQLQL::Adapters::Pg::Executor.new(
+      write_url: "postgres://writer/app",
+      connection_factory: ->(_url) { conn }
+    )
+
+    assert_raise(ArgumentError) do
+      executor.execute_procedure(schema: "public", function_name: "cmd; DROP TABLE users", params: [])
+    end
+  end
+
+  def test_passes_through_p0001_domain_errors_as_command_input_error
+    fake_result = Object.new
+    def fake_result.error_field(code)
+      case code
+      when PG::PG_DIAG_SQLSTATE then "P0002"
+      when PG::PG_DIAG_MESSAGE_PRIMARY then "order not found"
+      end
+    end
+
+    domain_err = PG::RaiseException.new("ERROR: order not found")
+    domain_err.define_singleton_method(:result) { fake_result }
+
+    conn = FakeConnection.new(url: "postgres://writer/app", error: domain_err)
+    executor = SQLQL::Adapters::Pg::Executor.new(
+      write_url: "postgres://writer/app",
+      connection_factory: ->(_url) { conn }
+    )
+
+    err = assert_raise(SQLQL::Core::CommandInputError) do
+      executor.execute_procedure(schema: "app", function_name: "cmd_cancel_order", params: [999])
+    end
+    assert_equal("order not found", err.message)
+  end
+end
