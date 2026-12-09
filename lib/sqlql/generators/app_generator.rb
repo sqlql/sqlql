@@ -92,26 +92,32 @@ module SQLQL
           "db/commands/create_post.rb" => <<~RUBY,
             # frozen_string_literal: true
 
-            SQLQL::Core::CommandDSL.define(:create_post) do |c|
-              c.description "Create a new post"
-              c.schema "app"
-              c.language :sql
-              c.allowed_roles %w[member admin]
+            module Commands
+              def self.create_post
+                SQLQL::Core::CommandDSL.define(:create_post) do |c|
+                  c.description "Create a new post"
+                  c.schema "app"
+                  c.language :sql
+                  c.allowed_roles %w[member admin]
 
-              title = c.arg :title, :text, description: "Post title"
-              is_public = c.arg :is_public, :boolean, required: false
-              user_id = c.ctx :user_id, :bigint
+                  title = c.arg :title, :text, description: "Post title"
+                  is_public = c.arg :is_public, :boolean, required: false
+                  user_id = c.ctx :user_id, :bigint
 
-              c.returns :jsonb
-              c.insert_into :posts do |i|
-                i.values({
-                  user_id: user_id,
-                  title: title,
-                  is_public: "COALESCE(\#{is_public}, true)"
-                })
-                i.returning "jsonb_build_object('id', id, 'title', title)"
+                  c.returns :jsonb
+                  c.insert_into :posts do |i|
+                    i.values({
+                      user_id: user_id,
+                      title: title,
+                      is_public: "COALESCE(\#{is_public}, true)"
+                    })
+                    i.returning "jsonb_build_object('id', id, 'title', title)"
+                  end
+                end
               end
             end
+
+            Commands.create_post
           RUBY
           "app.rb" => <<~RUBY,
             # frozen_string_literal: true
@@ -121,6 +127,7 @@ module SQLQL
             require "sqlql/adapters/pg/executor"
             require "sqlql/adapters/rack/app"
             require "sqlql/adapters/mcp/server"
+            require_relative "db/commands/create_post"
 
             LABEL_POLICY = SQLQL::Core::LabelPolicy.new(
               roles: {
@@ -148,14 +155,15 @@ module SQLQL
             )
 
             COMMANDS = SQLQL::Core::CommandRegistry.new(
-              commands: Dir.glob(File.expand_path("db/commands/*.rb", __dir__)).sort.map do |path|
-                eval(File.read(path), binding, path).to_command_spec
-              end
+              commands: [
+                Commands.create_post.to_command_spec
+              ]
             )
 
             EXECUTOR = SQLQL::Adapters::Pg::Executor.new(
               read_url: ENV.fetch("SQLQL_READ_URL", ENV.fetch("DATABASE_URL", "postgres://sqlql_reader:sqlql_reader_dev@localhost:5432/#{db_name}")),
-              write_url: ENV.fetch("SQLQL_WRITE_URL", ENV.fetch("DATABASE_URL", "postgres://sqlql_app:sqlql_app_dev@localhost:5432/#{db_name}"))
+              write_url: ENV.fetch("SQLQL_WRITE_URL", ENV.fetch("DATABASE_URL", "postgres://sqlql_app:sqlql_app_dev@localhost:5432/#{db_name}")),
+              capture_write_lsn: true
             )
 
             ENGINE = SQLQL::Core::Engine.new(
@@ -167,11 +175,29 @@ module SQLQL
 
             LIVE_MANAGER = SQLQL::Core::LiveQueryManager.new(engine: ENGINE)
 
+            # Opt-in development bearer token authenticator.
+            # Replace with SQLQL::Adapters::Auth::OIDCVerifier in production.
+            DEV_TOKEN = ENV["SQLQL_DEV_TOKEN"]
+            AUTHENTICATOR = if DEV_TOKEN && !DEV_TOKEN.empty?
+              lambda do |token|
+                next nil unless token == DEV_TOKEN
+
+                SQLQL::Core::Principal.new(
+                  actor: "dev-user-1",
+                  role: "member",
+                  context: { user_id: 1 },
+                  auth_method: :dev_bearer
+                )
+              end
+            end
+
             APP = SQLQL::Adapters::Rack::App.new(
               engine: ENGINE,
+              authenticator: AUTHENTICATOR,
               allow_anonymous: true,
               default_role: "anonymous",
-              live_query_manager: LIVE_MANAGER
+              live_query_manager: LIVE_MANAGER,
+              executor: EXECUTOR
             )
           RUBY
           "config.ru" => <<~RUBY

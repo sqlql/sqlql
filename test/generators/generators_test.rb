@@ -30,6 +30,40 @@ class GeneratorsAndCliTest < Test::Unit::TestCase
 
       create_post_rb = File.read(File.join(dir, "my_blog", "db/commands/create_post.rb"))
       assert_includes(create_post_rb, "c.language :sql")
+
+      app_rb = File.read(File.join(dir, "my_blog", "app.rb"))
+      assert_not_includes(app_rb, "eval(")
+      assert_includes(app_rb, 'require_relative "db/commands/create_post"')
+      assert_includes(app_rb, "capture_write_lsn: true")
+      assert_includes(app_rb, "executor: EXECUTOR")
+      assert_includes(app_rb, "authenticator: AUTHENTICATOR")
+      assert_includes(app_rb, "SQLQL_DEV_TOKEN")
+
+      # Generated app.rb and command must pass `sqlql lint` cleanly
+      lint_out = StringIO.new
+      lint_err = StringIO.new
+      lint_code = SQLQL::CLI::App.new(stdout: lint_out, stderr: lint_err).run([
+        "lint",
+        File.join(dir, "my_blog", "app.rb"),
+        File.join(dir, "my_blog", "db/commands/create_post.rb")
+      ])
+      assert_equal(0, lint_code, "#{lint_out.string}\n#{lint_err.string}")
+      assert_includes(lint_out.string, "Spinelable lint passed")
+
+      # Generated db/commands/create_post.rb must load cleanly in `sqlql db sync`
+      fake_conn = Object.new
+      fake_conn.define_singleton_method(:transaction) { |&b| b.call(self) }
+      fake_conn.define_singleton_method(:exec) { |_sql| [] }
+      fake_conn.define_singleton_method(:exec_params) { |_sql, _params| [] }
+
+      sync_out = StringIO.new
+      sync_code = SQLQL::CLI::App.new(stdout: sync_out, pg_connection_factory: ->(_u) { fake_conn }).run([
+        "db", "sync",
+        "--commands=#{File.join(dir, 'my_blog', 'db/commands')}",
+        "--dry-run"
+      ])
+      assert_equal(0, sync_code)
+      assert_includes(sync_out.string, '[dry-run] synced  "app"."cmd_create_post"(text, boolean, bigint)')
     end
   end
 
