@@ -33,6 +33,12 @@ module SQLQL
         TracePoint
       ].freeze
 
+      CORE_PATH_PATTERN = %r{(?:\A|/)lib/sqlql/core(?:/|\z)}
+
+      def self.core_path?(path)
+        CORE_PATH_PATTERN.match?(path.to_s.tr("\\", "/"))
+      end
+
       Violation = Data.define(:path, :line, :severity, :rule, :message)
 
       class Report
@@ -130,11 +136,16 @@ module SQLQL
         Report.new(visitor.violations)
       end
 
-      def lint_files(paths, check_external_requires: true)
+      def lint_files(paths, check_external_requires: :auto)
         all_violations = []
         paths.each do |path|
           source = File.read(path)
-          report = lint_source(source, path: path, check_external_requires: check_external_requires)
+          check_boundary = if check_external_requires == :auto
+            self.class.core_path?(path)
+          else
+            check_external_requires
+          end
+          report = lint_source(source, path: path, check_external_requires: check_boundary)
           all_violations.concat(report.violations)
         end
         Report.new(all_violations)

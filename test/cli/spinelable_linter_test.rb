@@ -1,6 +1,10 @@
 # frozen_string_literal: true
 
 require_relative "../test_helper"
+require "fileutils"
+require "stringio"
+require "tmpdir"
+require "sqlql/cli/app"
 
 class SpinelableLinterTest < Test::Unit::TestCase
   def setup
@@ -69,5 +73,39 @@ class SpinelableLinterTest < Test::Unit::TestCase
     assert_false(report.failed?)
     assert_equal(1, report.warning_count)
     assert_equal("Spinelable/SymbolToProc", report.violations.first.rule)
+  end
+
+  def test_lint_files_auto_scopes_core_boundary_to_core_paths_and_supports_flag
+    Dir.mktmpdir do |dir|
+      app_file = File.join(dir, "app.rb")
+      core_file = File.join(dir, "lib/sqlql/core/sample.rb")
+      FileUtils.mkdir_p(File.dirname(core_file))
+
+      File.write(app_file, "require \"sqlql\"\nX = 1\n")
+      File.write(core_file, "require \"pg\"\nY = 2\n")
+
+      # Auto mode allows require in user app.rb, but flags lib/sqlql/core/
+      auto_app_report = @linter.lint_files([app_file])
+      assert_false(auto_app_report.failed?)
+      assert_empty(auto_app_report.violations)
+
+      auto_core_report = @linter.lint_files([core_file])
+      assert_true(auto_core_report.failed?)
+      assert_equal(["Spinelable/CoreBoundary"], auto_core_report.violations.map { |v| v.rule })
+
+      # CLI default auto mode passes user app.rb, fails with --core-boundary
+      out1 = StringIO.new
+      code1 = SQLQL::CLI::App.new(stdout: out1, stderr: StringIO.new).run(["lint", app_file])
+      assert_equal(0, code1, out1.string)
+
+      out2 = StringIO.new
+      code2 = SQLQL::CLI::App.new(stdout: out2, stderr: StringIO.new).run(["lint", "--core-boundary", app_file])
+      assert_equal(1, code2)
+      assert_includes(out2.string, "Spinelable/CoreBoundary")
+
+      out3 = StringIO.new
+      code3 = SQLQL::CLI::App.new(stdout: out3, stderr: StringIO.new).run(["lint", "--no-core-boundary", core_file])
+      assert_equal(0, code3, out3.string)
+    end
   end
 end

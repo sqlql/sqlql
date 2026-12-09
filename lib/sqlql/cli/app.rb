@@ -55,9 +55,16 @@ module SQLQL
       private
 
       def run_lint(args)
-        targets = args.empty? ? Dir.glob("lib/sqlql/core/**/*.rb").sort : args
+        core_boundary = :auto
+        parser = OptionParser.new do |opts|
+          opts.on("--[no-]core-boundary", "Enforce Spinelable/CoreBoundary external require checks") do |v|
+            core_boundary = v
+          end
+        end
+        rest = parser.parse(args)
+        targets = rest.empty? ? Dir.glob("lib/sqlql/core/**/*.rb").sort : rest
         linter = SpinelableLinter.new
-        report = linter.lint_files(targets)
+        report = linter.lint_files(targets, check_external_requires: core_boundary)
         if report.violations.empty?
           @stdout.puts("Spinelable lint passed (#{targets.length} files checked).")
           0
