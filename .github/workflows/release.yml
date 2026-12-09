@@ -43,7 +43,7 @@ jobs:
           ruby-version: "3.4"
 
       - name: Configure RubyGems OIDC Trusted Publishing credentials
-        uses: rubygems/configure-rubygems-credentials@v2
+        uses: rubygems/configure-rubygems-credentials@v2.2.0
         with:
           owner: "67439"
 
