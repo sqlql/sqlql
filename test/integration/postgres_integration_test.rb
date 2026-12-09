@@ -2,9 +2,12 @@
 
 require_relative "../test_helper"
 require "fileutils"
+require "json"
 require "open3"
 require "pg"
+require "stringio"
 require "tmpdir"
+require "sqlql/cli/app"
 require "sqlql/adapters/pg_query/parser"
 require "sqlql/adapters/pg/executor"
 require "sqlql/adapters/pg/migrator"
@@ -332,5 +335,162 @@ class PostgresIntegrationTest < Test::Unit::TestCase
       app_conn&.close
       listen_conn&.close
     end
+  end
+
+  def test_scaffolded_app_end_to_end_with_roles_commands_rack_and_plpgsql_returning_into
+    admin_conn = PG.connect(host: @sock_dir, user: "sqlql_super", dbname: "postgres")
+    admin_conn.exec("DROP DATABASE IF EXISTS demo_blog_e2e")
+    admin_conn.exec("CREATE DATABASE demo_blog_e2e")
+    admin_conn.close
+
+    demo_super = PG.connect(host: @sock_dir, user: "sqlql_super", dbname: "demo_blog_e2e")
+
+    Dir.mktmpdir("sqlql-new-e2e-") do |dir|
+      # 1. Scaffold via `sqlql new demo_blog`
+      out = StringIO.new
+      err = StringIO.new
+      code = SQLQL::CLI::App.new(stdout: out, stderr: err).run(["new", "demo_blog", "--dir=#{dir}"])
+      assert_equal(0, code, err.string)
+
+      app_root = File.join(dir, "demo_blog")
+
+      # 2. Apply generated 00_roles.sql in fresh DB
+      demo_super.exec(File.read(File.join(app_root, "db/init/00_roles.sql")))
+
+      # 3. Run `sqlql db migrate` + `--dump-schema` (and verify PG 18 \restrict is normalized)
+      super_url = "postgres://sqlql_super@/demo_blog_e2e?host=#{@sock_dir}"
+      schema_dump_path = File.join(app_root, "db/schema.sql")
+      mig_out = StringIO.new
+      mig_err = StringIO.new
+      mig_code = SQLQL::CLI::App.new(stdout: mig_out, stderr: mig_err).run([
+        "db", "migrate",
+        "--dir=#{File.join(app_root, 'db/migrations')}",
+        "--url=#{super_url}",
+        "--dump-schema=#{schema_dump_path}"
+      ])
+      assert_equal(0, mig_code, "#{mig_out.string}\n#{mig_err.string}")
+      assert_true(File.exist?(schema_dump_path))
+      dumped = File.read(schema_dump_path)
+      assert_includes(dumped, "CREATE TABLE public.posts")
+      assert_not_includes(dumped, "\\restrict")
+      assert_not_includes(dumped, "\\unrestrict")
+
+      # 4. Run `sqlql db sync` with real sqlql_writer owner & sqlql_app grantee
+      sync_out = StringIO.new
+      sync_err = StringIO.new
+      sync_code = SQLQL::CLI::App.new(stdout: sync_out, stderr: sync_err).run([
+        "db", "sync",
+        "--commands=#{File.join(app_root, 'db/commands')}",
+        "--url=#{super_url}",
+        "--owner=sqlql_writer",
+        "--app-role=sqlql_app",
+        "--prune"
+      ])
+      assert_equal(0, sync_code, "#{sync_out.string}\n#{sync_err.string}")
+      assert_includes(sync_out.string, 'synced  "app"."cmd_create_post"(text, boolean, bigint)')
+
+      # 5. Seed one public and one private post
+      demo_super.exec(<<~SQL)
+        INSERT INTO public.posts (user_id, title, is_public) VALUES
+          (1, 'Hello Public', true),
+          (1, 'Private Draft', false);
+      SQL
+
+      # 6. Boot the ACTUAL generated app.rb in a clean Ruby subprocess and exercise HTTP Query + create_post Command
+      lib_dir = File.expand_path("../../lib", __dir__)
+      env = {
+        "SQLQL_READ_URL" => "postgres://sqlql_reader@/demo_blog_e2e?host=#{@sock_dir}",
+        "SQLQL_WRITE_URL" => "postgres://sqlql_app@/demo_blog_e2e?host=#{@sock_dir}",
+        "SQLQL_DEV_TOKEN" => "dev-secret-token"
+      }
+      probe_script = <<~RUBY
+        require "json"
+        require "stringio"
+        require_relative #{File.join(app_root, 'app.rb').inspect}
+
+        def post(path, body, headers = {})
+          env = {
+            "REQUEST_METHOD" => "POST",
+            "PATH_INFO" => path,
+            "CONTENT_TYPE" => "application/json",
+            "rack.input" => StringIO.new(JSON.generate(body))
+          }.merge(headers)
+          st, hdrs, chunks = APP.call(env)
+          [st, hdrs, JSON.parse(chunks.join)]
+        end
+
+        anon_q = post("/sqlql", { "sql" => "SELECT title FROM posts ORDER BY id" })
+        anon_cmd = post("/sqlql/commands/create_post", { "args" => { "title" => "Denied" } })
+        member_cmd = post(
+          "/sqlql/commands/create_post",
+          { "args" => { "title" => "Created Via Command", "is_public" => false } },
+          { "HTTP_AUTHORIZATION" => "Bearer dev-secret-token" }
+        )
+        lsn = member_cmd[1]["x-sqlql-lsn"]
+        member_q = post(
+          "/sqlql",
+          { "sql" => "SELECT title, is_public FROM posts ORDER BY id" },
+          { "HTTP_AUTHORIZATION" => "Bearer dev-secret-token", "HTTP_X_SQLQL_MIN_LSN" => lsn.to_s }
+        )
+
+        puts JSON.generate({
+          anon_q_status: anon_q[0],
+          anon_q_titles: anon_q[2].map { |r| r["title"] },
+          anon_cmd_status: anon_cmd[0],
+          member_cmd_status: member_cmd[0],
+          member_cmd_lsn: lsn,
+          member_cmd_result: member_cmd[2]["result"],
+          member_q_status: member_q[0],
+          member_q_titles: member_q[2].map { |r| r["title"] }
+        })
+      RUBY
+
+      stdout, stderr, status = Open3.capture3(env, RbConfig.ruby, "-I#{lib_dir}", "-e", probe_script)
+      assert_true(status.success?, "app.rb probe failed:\nSTDOUT: #{stdout}\nSTDERR: #{stderr}")
+
+      data = JSON.parse(stdout)
+      assert_equal(200, data["anon_q_status"])
+      assert_equal(["Hello Public"], data["anon_q_titles"])
+      assert_equal(403, data["anon_cmd_status"])
+      assert_equal(200, data["member_cmd_status"])
+      assert_match(%r{\A[0-9A-Fa-f]+/[0-9A-Fa-f]+\z}, data["member_cmd_lsn"])
+      created_payload = JSON.parse(data["member_cmd_result"].first["cmd_create_post"])
+      assert_equal("Created Via Command", created_payload["title"])
+      assert_equal(200, data["member_q_status"])
+      assert_equal(["Hello Public", "Private Draft", "Created Via Command"], data["member_q_titles"])
+
+      # 7. Also verify PL/pgSQL `returning_into` works end-to-end on real PostgreSQL
+      plpgsql_cmd = SQLQL::Core::CommandDSL.define(:create_post_plpgsql) do |c|
+        c.schema "app"
+        c.returns :jsonb
+        title = c.arg :title, :text
+        user_id = c.ctx :user_id, :bigint
+        created = c.var :created, :jsonb
+
+        c.guard "length(trim(#{title})) > 0", error: "title must not be blank", errcode: "P0001"
+        c.insert_into :posts do |i|
+          i.values({ user_id: user_id, title: title, is_public: "true" })
+          i.returning_into "jsonb_build_object('id', id, 'title', title)", created
+        end
+        c.return_expr created
+      end
+
+      syncer = SQLQL::Adapters::Pg::CommandSyncer.new(connection: demo_super, owner: "sqlql_writer", app_role: "sqlql_app")
+      syncer.sync([plpgsql_cmd], prune: false)
+
+      app_conn = PG.connect(host: @sock_dir, user: "sqlql_app", dbname: "demo_blog_e2e")
+      begin
+        res = app_conn.exec_params('SELECT * FROM "app"."cmd_create_post_plpgsql"($1, $2)', ["PLpgSQL Post", 1])
+        parsed = JSON.parse(res.first["cmd_create_post_plpgsql"])
+        assert_equal("PLpgSQL Post", parsed["title"])
+      ensure
+        app_conn.close
+      end
+    end
+  ensure
+    demo_super&.close
+    cleanup = PG.connect(host: @sock_dir, user: "sqlql_super", dbname: "postgres")
+    cleanup.exec("DROP DATABASE IF EXISTS demo_blog_e2e")
+    cleanup.close
   end
 end
