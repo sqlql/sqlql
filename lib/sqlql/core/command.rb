@@ -426,7 +426,7 @@ module SQLQL
     end
 
     class CommandResponse
-      attr_reader :status, :result, :error, :confirmation_token, :preview, :audit_event
+      attr_reader :status, :result, :error, :confirmation_token, :preview, :audit_event, :lsn
 
       def initialize(
         status:,
@@ -435,7 +435,8 @@ module SQLQL
         confirmation_required: false,
         confirmation_token: nil,
         preview: nil,
-        audit_event: nil
+        audit_event: nil,
+        lsn: nil
       )
         @status = status
         @result = result
@@ -444,6 +445,7 @@ module SQLQL
         @confirmation_token = confirmation_token
         @preview = preview
         @audit_event = audit_event
+        @lsn = lsn
       end
 
       def ok?

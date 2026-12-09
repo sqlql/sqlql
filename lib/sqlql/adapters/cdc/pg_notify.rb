@@ -68,6 +68,17 @@ module SQLQL
           @listening = true
         end
 
+        # Re-establish LISTEN after a PostgreSQL restart/upgrade/failover and
+        # broadcast a ResyncEvent so live subscribers recover any missed updates.
+        def reconnect_and_resync!(new_connection: nil)
+          @connection = new_connection unless new_connection.nil?
+          @listening = false
+          ensure_listening!
+          event = Core::ChangeEvent.resync
+          @broker.publish(event) unless @broker.nil?
+          event
+        end
+
         def parse_payload(json_str)
           data = JSON.parse(json_str)
           return nil unless data.is_a?(Hash) && data["table"].is_a?(String)

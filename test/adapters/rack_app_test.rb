@@ -229,4 +229,36 @@ class RackAppTest < Test::Unit::TestCase
     assert_equal(200, step2.status)
     assert_equal({ "result" => { "deleted_id" => 99 } }, JSON.parse(step2.body))
   end
+
+  def test_lsn_headers_propagate_between_command_and_query
+    seen_min_lsns = []
+    lsn_exec = Object.new
+    lsn_exec.define_singleton_method(:last_write_lsn) { "0/16B3748" }
+    lsn_exec.define_singleton_method(:with_min_lsn) do |lsn, &blk|
+      seen_min_lsns << lsn
+      blk.call
+    end
+    lsn_exec.define_singleton_method(:execute) { |_sql| [{ "id" => 1, "name" => "Alice" }] }
+
+    no_confirm_reg = SQLQL::Core::CommandRegistry.new(
+      commands: [
+        SQLQL::Core::CommandSpec.new(
+          name: :touch,
+          allowed_roles: %w[admin],
+          handler: SQLQL::Core::RubyCommand.new { |_a, _c| { "ok" => true } }
+        )
+      ]
+    )
+    engine = SQLQL::Core::Engine.new(schema: @schema, parser: @parser, executor: lsn_exec, command_registry: no_confirm_reg)
+    app = SQLQL::Adapters::Rack::App.new(engine: engine, executor: lsn_exec, default_role: "admin")
+    mock = Rack::MockRequest.new(app)
+
+    cmd_res = mock.post("/sqlql/commands/touch", "CONTENT_TYPE" => "application/json", input: "{}")
+    assert_equal(200, cmd_res.status)
+    assert_equal("0/16B3748", cmd_res.headers["x-sqlql-lsn"])
+
+    q_res = mock.post("/sqlql", "HTTP_X_SQLQL_MIN_LSN" => "0/16B3748", input: "SELECT id, name FROM users")
+    assert_equal(200, q_res.status)
+    assert_equal(["0/16B3748"], seen_min_lsns)
+  end
 end

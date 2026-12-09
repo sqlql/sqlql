@@ -57,6 +57,34 @@ class CdcAdaptersTest < Test::Unit::TestCase
     assert_equal("posts", received.first.table)
     assert_equal(:insert, received.first.operation)
     assert_equal(42, received.first.record_id)
+
+    # Reconnect & resync after PG restart/upgrade broadcasts ResyncEvent
+    listener.reconnect_and_resync!
+    assert_equal(2, received.length)
+    assert_true(received.last.resync?)
+  end
+
+  def test_pg_logical_failover_slot_and_auto_recreate_emits_resync
+    pg17_slot = SQLQL::Adapters::CDC::PgLogical.create_slot_sql(slot_name: "sqlql_slot", failover: true)
+    assert_equal("SELECT pg_create_logical_replication_slot('sqlql_slot', 'pgoutput', false, false, true);", pg17_slot)
+
+    broker = SQLQL::Adapters::CDC::InMemoryBroker.new
+    received = []
+    broker.subscribe { |ev| received << ev }
+
+    executed = []
+    fake_conn = Object.new
+    fake_conn.define_singleton_method(:exec) do |sql|
+      executed << sql
+      []
+    end
+
+    logical = SQLQL::Adapters::CDC::PgLogical.new(broker: broker)
+    status = logical.ensure_slot!(connection: fake_conn, slot_name: "sqlql_slot", failover: true)
+    assert_equal({ created: true, resynced: true }, status)
+    assert_includes(executed, pg17_slot)
+    assert_equal(1, received.length)
+    assert_true(received.first.resync?)
   end
 
   def test_pg_logical_decodes_pgoutput_relation_insert_update_delete_and_generates_ddl

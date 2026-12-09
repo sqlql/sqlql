@@ -23,9 +23,18 @@ module SQLQL
           %(CREATE PUBLICATION "#{publication}" FOR TABLE #{table_list};)
         end
 
-        def self.create_slot_sql(slot_name:)
+        def self.create_slot_sql(slot_name:, failover: false)
           Core::CommandDSL.validate_identifier!(slot_name, "slot_name")
-          "SELECT pg_create_logical_replication_slot('#{slot_name}', 'pgoutput');"
+          if failover
+            "SELECT pg_create_logical_replication_slot('#{slot_name}', 'pgoutput', false, false, true);"
+          else
+            "SELECT pg_create_logical_replication_slot('#{slot_name}', 'pgoutput');"
+          end
+        end
+
+        def self.slot_exists_sql(slot_name:)
+          Core::CommandDSL.validate_identifier!(slot_name, "slot_name")
+          "SELECT slot_name, confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = '#{slot_name}';"
         end
 
         def self.slot_lag_sql(slot_name:)
@@ -220,6 +229,29 @@ module SQLQL
         def initialize(broker: nil, decoder: nil)
           @broker = broker
           @decoder = decoder || PgOutputDecoder.new
+        end
+
+        # Ensures the logical replication slot exists (auto-recreating it after
+        # major PostgreSQL upgrades or Blue/Green cutovers) and publishes a
+        # ResyncEvent to the broker so all LiveQuery subscribers re-evaluate cleanly.
+        def ensure_slot!(connection:, slot_name:, failover: false, emit_resync_on_create: true)
+          res = connection.exec(self.class.slot_exists_sql(slot_name: slot_name))
+          rows = res.respond_to?(:to_a) ? res.to_a : []
+          return { created: false, resynced: false } unless rows.empty?
+
+          connection.exec(self.class.create_slot_sql(slot_name: slot_name, failover: failover))
+          resynced = false
+          if emit_resync_on_create && !@broker.nil?
+            @broker.publish(Core::ChangeEvent.resync)
+            resynced = true
+          end
+          { created: true, resynced: resynced }
+        end
+
+        def publish_resync!(lsn: nil)
+          event = Core::ChangeEvent.resync(lsn: lsn)
+          @broker.publish(event) unless @broker.nil?
+          event
         end
 
         def handle_wal_message(binary_msg, &on_event)

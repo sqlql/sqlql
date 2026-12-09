@@ -26,7 +26,8 @@ module SQLQL
           max_response_bytes: nil,
           request_id_generator: nil,
           live_query_manager: nil,
-          sse_max_events: nil
+          sse_max_events: nil,
+          executor: nil
         )
           @engine = engine
           @path = normalize_path(path)
@@ -39,6 +40,7 @@ module SQLQL
           @request_id_generator = request_id_generator || -> { SecureRandom.uuid }
           @live_query_manager = live_query_manager
           @sse_max_events = sse_max_events
+          @executor = executor
         end
 
         def call(env)
@@ -75,6 +77,7 @@ module SQLQL
           parsed = parse_query_body(env)
           return json_error(400, parsed[:error], request_id) if parsed[:error]
 
+          min_lsn = non_empty_string(env["HTTP_X_SQLQL_MIN_LSN"])
           request = Core::QueryRequest.new(
             sql: parsed[:sql],
             context: auth[:context],
@@ -82,7 +85,8 @@ module SQLQL
             actor: auth[:actor],
             acting_for: auth[:acting_for],
             why: parsed[:why],
-            request_id: request_id
+            request_id: request_id,
+            min_lsn: min_lsn
           )
 
           if !@live_query_manager.nil? && Core::LiveQueryParser.parse(request.sql).live?
@@ -94,7 +98,11 @@ module SQLQL
             )
           end
 
-          response = @engine.execute_query(request)
+          response = if !min_lsn.nil? && !@executor.nil? && @executor.respond_to?(:with_min_lsn)
+            @executor.with_min_lsn(min_lsn) { @engine.execute_query(request) }
+          else
+            @engine.execute_query(request)
+          end
           if response.ok?
             json_ok(200, response.rows, request_id)
           else
@@ -123,7 +131,9 @@ module SQLQL
 
           response = @engine.execute_command(request)
           if response.ok?
-            json_ok(200, { "result" => response.result }, request_id)
+            lsn = response.lsn || (@executor.respond_to?(:last_write_lsn) ? @executor.last_write_lsn : nil)
+            extra = lsn.nil? ? {} : { "x-sqlql-lsn" => lsn }
+            json_ok(200, { "result" => response.result }, request_id, extra_headers: extra)
           elsif response.confirmation_required?
             payload = {
               "confirmation_required" => true,
@@ -270,7 +280,7 @@ module SQLQL
           stripped.empty? ? "/" : stripped
         end
 
-        def json_ok(status, payload, request_id)
+        def json_ok(status, payload, request_id, extra_headers: {})
           body = JSON.generate(payload)
           if @max_response_bytes && body.bytesize > @max_response_bytes
             return json_error(
@@ -280,7 +290,7 @@ module SQLQL
             )
           end
 
-          [status, base_headers(request_id), [body]]
+          [status, base_headers(request_id).merge(extra_headers), [body]]
         end
 
         def json_error(status, message, request_id, extra_headers: {})

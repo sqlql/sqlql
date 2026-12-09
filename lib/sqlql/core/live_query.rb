@@ -72,6 +72,10 @@ module SQLQL
     class ChangeEvent
       attr_reader :table, :operation, :schema, :record_id, :payload, :lsn
 
+      def self.resync(lsn: nil)
+        new(table: "*", operation: :resync, schema: "*", lsn: lsn)
+      end
+
       def initialize(table:, operation:, schema: "public", record_id: nil, payload: nil, lsn: nil)
         @table = table.to_s.downcase
         @operation = operation.to_sym
@@ -79,6 +83,10 @@ module SQLQL
         @record_id = record_id
         @payload = payload
         @lsn = lsn
+      end
+
+      def resync?
+        @operation == :resync || @table == "*"
       end
     end
 
@@ -202,8 +210,9 @@ module SQLQL
 
       def handle_change(change_event)
         emitted = []
+        is_resync = change_event.resync?
         @subscriptions.each_value do |sub|
-          next unless sub.matches_table?(change_event.table)
+          next unless is_resync || sub.matches_table?(change_event.table)
 
           response = @engine.execute_query(sub.request)
           next unless response.ok?

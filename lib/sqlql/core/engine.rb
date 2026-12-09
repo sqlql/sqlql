@@ -9,9 +9,9 @@ require_relative "command"
 module SQLQL
   module Core
     class QueryRequest
-      attr_reader :sql, :context, :role, :actor, :acting_for, :why, :request_id
+      attr_reader :sql, :context, :role, :actor, :acting_for, :why, :request_id, :min_lsn
 
-      def initialize(sql:, context: nil, role: nil, actor: nil, acting_for: nil, principal: nil, why: nil, request_id: "unknown")
+      def initialize(sql:, context: nil, role: nil, actor: nil, acting_for: nil, principal: nil, why: nil, request_id: "unknown", min_lsn: nil)
         @sql = sql
         @context = if !context.nil?
           context
@@ -25,6 +25,7 @@ module SQLQL
         @acting_for = !acting_for.nil? ? acting_for : (principal.nil? ? nil : principal.acting_for)
         @why = why
         @request_id = request_id
+        @min_lsn = min_lsn
       end
     end
 

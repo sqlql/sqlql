@@ -99,5 +99,14 @@ class CoreLiveQueryTest < Test::Unit::TestCase
     posts_db << { "id" => 4, "tenant_id" => 2, "title" => "Third T2" }
     manager.handle_change(SQLQL::Core::ChangeEvent.new(table: "posts", operation: :insert, record_id: 4))
     assert_equal(2, t2_updates.length)
+
+    # ResyncEvent (after PG upgrade / failover / reconnect) re-evaluates all active subscriptions
+    posts_db << { "id" => 5, "tenant_id" => 1, "title" => "Missed During Upgrade" }
+    resync_emitted = manager.handle_change(SQLQL::Core::ChangeEvent.resync(lsn: "0/200"))
+    assert_equal(1, resync_emitted.length)
+    assert_equal(2, t1_updates.length)
+    assert_equal(:update, t1_updates.last.event_type)
+    assert_true(t1_updates.last.change_event.resync?)
+    assert_equal(2, t1_updates.last.rows.length)
   end
 end

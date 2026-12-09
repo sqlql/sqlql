@@ -467,6 +467,7 @@ sub_res = live_manager.subscribe(
   )
 ) { |upd| live_events << upd.event_type }
 live_manager.handle_change(SQLQL::Core::ChangeEvent.new(table: "users", operation: :insert, record_id: 1))
+live_manager.handle_change(SQLQL::Core::ChangeEvent.resync(lsn: "0/100"))
 live_manager.unsubscribe(sub_res.subscription.id)
 
 # 10. TypeInferrer (TypeScript & RBS generation)

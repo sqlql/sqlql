@@ -13,8 +13,9 @@ module SQLQL
       # (PgBouncer / RDS Proxy friendly), JSON_AGG parsing, and PG::Error sanitization.
       class Executor
         IDENTIFIER_PATTERN = /\A[a-zA-Z_][a-zA-Z0-9_]*\z/
+        LSN_PATTERN = /\A[0-9A-Fa-f]+\/[0-9A-Fa-f]+\z/
 
-        attr_reader :read_url, :write_url, :statement_timeout_ms
+        attr_reader :read_url, :write_url, :statement_timeout_ms, :last_write_lsn
 
         def initialize(
           url: nil,
@@ -28,6 +29,7 @@ module SQLQL
           write_password_provider: nil,
           statement_timeout_ms: 5000,
           read_only: true,
+          capture_write_lsn: false,
           connection_factory: nil
         )
           @read_url = read_url || url
@@ -47,14 +49,25 @@ module SQLQL
 
           @statement_timeout_ms = statement_timeout_ms
           @read_only = read_only
+          @capture_write_lsn = capture_write_lsn
+          @last_write_lsn = nil
           @connection_factory = connection_factory || ->(conn_url) { ::PG.connect(conn_url) }
           @owned_read_connection = nil
           @owned_write_connection = nil
           @mutex = Mutex.new
         end
 
-        def execute(sql)
-          conn = obtain_read_connection
+        def with_min_lsn(min_lsn)
+          prev = Thread.current[:sqlql_min_lsn]
+          Thread.current[:sqlql_min_lsn] = min_lsn
+          yield
+        ensure
+          Thread.current[:sqlql_min_lsn] = prev
+        end
+
+        def execute(sql, min_lsn: nil)
+          effective_min_lsn = min_lsn || Thread.current[:sqlql_min_lsn]
+          conn = obtain_read_connection_for_lsn(effective_min_lsn)
           result = conn.transaction do |tx|
             tx.exec("SET TRANSACTION READ ONLY") if @read_only
             apply_statement_timeout(tx)
@@ -87,7 +100,12 @@ module SQLQL
           conn = obtain_write_connection
           result = conn.transaction do |tx|
             apply_statement_timeout(tx)
-            tx.exec_params(sql, params)
+            res = tx.exec_params(sql, params)
+            if @capture_write_lsn
+              lsn_res = tx.exec("SELECT pg_current_wal_lsn()::text")
+              @last_write_lsn = lsn_res.ntuples > 0 ? lsn_res.getvalue(0, 0) : nil
+            end
+            res
           end
 
           result.to_a
@@ -115,6 +133,19 @@ module SQLQL
         end
 
         private
+
+        def obtain_read_connection_for_lsn(min_lsn)
+          read_conn = obtain_read_connection
+          return read_conn if min_lsn.nil? || min_lsn.empty?
+          return read_conn unless LSN_PATTERN.match?(min_lsn)
+
+          check = read_conn.exec(
+            "SELECT (NOT pg_is_in_recovery()) OR (pg_last_wal_replay_lsn() >= '#{min_lsn}'::pg_lsn)"
+          )
+          val = check.ntuples > 0 ? check.getvalue(0, 0) : nil
+          caught_up = (val == "t" || val == true)
+          caught_up ? read_conn : obtain_write_connection
+        end
 
         def obtain_read_connection
           return @external_read_connection unless @external_read_connection.nil?

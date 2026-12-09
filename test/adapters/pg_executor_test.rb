@@ -231,4 +231,40 @@ class PgExecutorTest < Test::Unit::TestCase
     end
     assert_equal("order not found", err.message)
   end
+
+  def test_read_your_own_writes_lsn_capture_and_writer_fallback_when_replica_lags
+    read_conn = FakeConnection.new(url: "postgres://reader/app", query_result: FakeResult.new(scalar: "f"))
+    write_conn = FakeConnection.new(
+      url: "postgres://writer/app",
+      query_result: FakeResult.new(scalar: '[{"id":1,"fresh":true}]'),
+      proc_result: FakeResult.new(rows: [{ "ok" => "t" }])
+    )
+    # Return LSN on pg_current_wal_lsn() query from write_conn
+    write_conn.define_singleton_method(:exec) do |sql|
+      @executed << sql
+      if sql.include?("pg_current_wal_lsn")
+        FakeResult.new(scalar: "0/16B3748")
+      else
+        @query_result
+      end
+    end
+
+    executor = SQLQL::Adapters::Pg::Executor.new(
+      read_connection: read_conn,
+      write_connection: write_conn,
+      capture_write_lsn: true
+    )
+
+    executor.execute_procedure(schema: "app", function_name: "cmd_create_post", params: [])
+    assert_equal("0/16B3748", executor.last_write_lsn)
+
+    # Replica returns "f" (lagging behind 0/16B3748) -> falls back to writer connection (in READ ONLY tx)
+    rows = executor.with_min_lsn("0/16B3748") do
+      executor.execute("SELECT JSON_AGG(t) FROM (SELECT id, fresh FROM posts) t")
+    end
+    assert_equal([{ "id" => 1, "fresh" => true }], rows)
+    assert(read_conn.executed.any? { |s| s.include?("pg_last_wal_replay_lsn() >= '0/16B3748'::pg_lsn") })
+    assert(write_conn.executed.any? { |s| s.include?("SET TRANSACTION READ ONLY") })
+    assert(write_conn.executed.any? { |s| s.include?("SELECT JSON_AGG(t)") })
+  end
 end
