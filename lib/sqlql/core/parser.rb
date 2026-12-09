@@ -37,18 +37,32 @@ module SQLQL
         end
       end
 
+      class SelectTarget
+        attr_reader :kind, :table, :column, :alias_name, :func_name, :literal_type
+
+        def initialize(kind:, table: nil, column: nil, alias_name: nil, func_name: nil, literal_type: nil)
+          @kind = kind
+          @table = table
+          @column = column
+          @alias_name = alias_name
+          @func_name = func_name
+          @literal_type = literal_type
+        end
+      end
+
       # Typed representation of a SQL statement / SELECT subtree.
       # Adapters translate parser-specific ASTs into this structure so Core
       # never walks untyped arbitrary JSON hashes.
       class SelectNode
-        attr_reader :cte_defs, :table_refs, :column_refs, :children
+        attr_reader :cte_defs, :table_refs, :column_refs, :select_targets, :children
 
-        def initialize(select: true, recursive_cte: false, cte_defs: [], table_refs: [], column_refs: [], children: [])
+        def initialize(select: true, recursive_cte: false, cte_defs: [], table_refs: [], column_refs: [], select_targets: [], children: [])
           @select = select
           @recursive_cte = recursive_cte
           @cte_defs = cte_defs
           @table_refs = table_refs
           @column_refs = column_refs
+          @select_targets = select_targets
           @children = children
         end
 

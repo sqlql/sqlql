@@ -27,8 +27,15 @@
 
 ## Two-Layer Verification
 
-1. **Fast static check (local & CI)**:
-   - `bundle exec rake lint:spinelable` (Prism-based AST + dependency boundary checker built into this repo)
-   - `rubocop_spinel` (`Spinel/Unsupported`) when RuboCop is enabled
-2. **Compiler verification (Phase 5 / CI)**:
-   - Run `spinel` / `spinel-lsp` / `spinel-mcp` directly against `lib/sqlql/core/` to catch whole-program type inference refusals and untyped slow paths.
+1. **Fast static check (local & CI, no `spinel` binary required)**:
+   - `bundle exec rake lint:spinelable` (Prism-based AST + `lib/sqlql/core/` dependency boundary checker built into this repo)
+2. **Real compiler verification (`rubocop-spinelable` + `matz/spinel`)**:
+   - Uses [`bash0C7/rubocop-spinelable`](https://github.com/bash0C7/rubocop-spinelable) (`Spinelable/Refusal`), which invokes `spinel --emit-types` on [`script/spinel_core_entry.rb`](../script/spinel_core_entry.rb) and reports actual Spinel compiler refusals at their exact lines in `lib/sqlql/core/`.
+   - Run with `spinel` on `PATH`:
+     ```bash
+     bundle exec rubocop --only Spinelable/Refusal --cache false lib/sqlql/core script/spinel_core_entry.rb
+     ```
+   - Or via Rake:
+     ```bash
+     bundle exec rake lint:spinel
+     ```

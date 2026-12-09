@@ -37,20 +37,24 @@ module SQLQL
     end
 
     class ColumnSpec
-      attr_reader :name, :label
+      attr_reader :name, :label, :type, :description
 
-      def initialize(name:, label: :public)
+      def initialize(name:, label: :public, type: nil, description: nil)
         @name = name.to_s
         @label = label
+        @type = type
+        @description = description
       end
     end
 
     class VirtualCTE
-      attr_reader :name, :builder
+      attr_reader :name, :builder, :columns, :description
 
-      def initialize(name:, builder:)
+      def initialize(name:, builder:, columns: [], description: nil)
         @name = name.to_s
         @builder = builder
+        @columns = columns.map { |c| c.to_s }
+        @description = description
       end
 
       def build_sql(context)
@@ -59,15 +63,16 @@ module SQLQL
     end
 
     class TableConfig
-      attr_reader :name, :columns, :policy, :raw_schema
+      attr_reader :name, :columns, :policy, :raw_schema, :description
 
-      def initialize(name:, columns:, policy: nil, raw_schema: "public")
+      def initialize(name:, columns:, policy: nil, raw_schema: "public", description: nil)
         @name = name.to_s
         @columns = columns.map do |col|
           col.is_a?(ColumnSpec) ? col : ColumnSpec.new(name: col)
         end
         @policy = policy
         @raw_schema = raw_schema
+        @description = description
       end
 
       def column_names
@@ -106,6 +111,14 @@ module SQLQL
 
       def table_names
         @tables.keys + @virtual_ctes.keys
+      end
+
+      def tables
+        @tables.values
+      end
+
+      def virtual_ctes
+        @virtual_ctes.values
       end
 
       def table?(name)

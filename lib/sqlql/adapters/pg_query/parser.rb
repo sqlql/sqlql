@@ -51,6 +51,7 @@ module SQLQL
 
           table_refs = []
           column_refs = []
+          select_targets = extract_select_targets(select_hash["targetList"])
           children = []
 
           select_hash.each do |key, val|
@@ -69,6 +70,7 @@ module SQLQL
             cte_defs: cte_defs,
             table_refs: table_refs,
             column_refs: column_refs,
+            select_targets: select_targets,
             children: children
           )
         end
@@ -114,6 +116,84 @@ module SQLQL
             column_refs << Core::Parser::ColumnRef.new(column: parts[0])
           else
             column_refs << Core::Parser::ColumnRef.new(table: parts[-2], column: parts[-1])
+          end
+        end
+
+        def extract_select_targets(target_list)
+          return [] unless target_list.is_a?(Array)
+
+          targets = []
+          target_list.each do |entry|
+            rt = entry.is_a?(Hash) ? entry["ResTarget"] : nil
+            next unless rt.is_a?(Hash)
+
+            alias_name = rt["name"]
+            alias_name = nil if alias_name.is_a?(String) && alias_name.empty?
+            val = rt["val"]
+            next unless val.is_a?(Hash)
+
+            if val.key?("ColumnRef")
+              targets << parse_column_target(val["ColumnRef"], alias_name)
+            elsif val.key?("FuncCall")
+              fc = val["FuncCall"]
+              fname = extract_func_name(fc)
+              targets << Core::Parser::SelectTarget.new(kind: :func, func_name: fname, alias_name: alias_name)
+            elsif val.key?("A_Const")
+              lit_type = extract_const_type(val["A_Const"])
+              targets << Core::Parser::SelectTarget.new(kind: :literal, literal_type: lit_type, alias_name: alias_name)
+            else
+              targets << Core::Parser::SelectTarget.new(kind: :unknown, alias_name: alias_name)
+            end
+          end
+          targets.compact
+        end
+
+        def parse_column_target(cref, alias_name)
+          fields = cref.is_a?(Hash) ? cref["fields"] : nil
+          return nil unless fields.is_a?(Array)
+
+          has_star = fields.any? { |f| f.is_a?(Hash) && f.key?("A_Star") }
+          parts = []
+          fields.each do |f|
+            next unless f.is_a?(Hash)
+
+            sval = f.dig("String", "sval")
+            parts << sval unless sval.nil?
+          end
+
+          if has_star
+            if parts.empty?
+              Core::Parser::SelectTarget.new(kind: :star)
+            else
+              Core::Parser::SelectTarget.new(kind: :table_star, table: parts.last)
+            end
+          elsif parts.length == 1
+            Core::Parser::SelectTarget.new(kind: :column, column: parts[0], alias_name: alias_name)
+          elsif parts.length >= 2
+            Core::Parser::SelectTarget.new(kind: :column, table: parts[-2], column: parts[-1], alias_name: alias_name)
+          end
+        end
+
+        def extract_func_name(fc)
+          return nil unless fc.is_a?(Hash) && fc["funcname"].is_a?(Array)
+
+          names = fc["funcname"].filter_map { |f| f.is_a?(Hash) ? f.dig("String", "sval") : nil }
+          names.last
+        end
+
+        def extract_const_type(aconst)
+          return "unknown" unless aconst.is_a?(Hash)
+
+          if aconst.key?("ival")
+            "bigint"
+          elsif aconst.key?("fval")
+            "numeric"
+          elsif aconst.key?("sval")
+            "text"
+          elsif aconst.key?("boolval")
+            "boolean"
+          else
+            "unknown"
           end
         end
       end

@@ -3,12 +3,13 @@
 module SQLQL
   module Core
     class AuditEvent
-      attr_reader :request_id, :kind, :actor, :why, :statement, :tables, :row_count, :duration_ms
+      attr_reader :request_id, :kind, :actor, :acting_for, :why, :statement, :tables, :row_count, :duration_ms
 
-      def initialize(request_id:, kind:, actor:, why:, statement:, tables: [], row_count: nil, duration_ms: nil)
+      def initialize(request_id:, kind:, actor:, why:, statement:, tables: [], row_count: nil, duration_ms: nil, acting_for: nil)
         @request_id = request_id
         @kind = kind
         @actor = actor
+        @acting_for = acting_for
         @why = why
         @statement = statement
         @tables = tables

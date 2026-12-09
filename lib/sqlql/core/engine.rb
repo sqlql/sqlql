@@ -4,19 +4,25 @@ require_relative "validator"
 require_relative "label_auth"
 require_relative "cte_builder"
 require_relative "audit"
+require_relative "command"
 
 module SQLQL
   module Core
-    class ExecutionError < StandardError; end
-
     class QueryRequest
-      attr_reader :sql, :context, :role, :actor, :why, :request_id
+      attr_reader :sql, :context, :role, :actor, :acting_for, :why, :request_id
 
-      def initialize(sql:, context: {}, role: nil, actor: nil, why: nil, request_id: "unknown")
+      def initialize(sql:, context: nil, role: nil, actor: nil, acting_for: nil, principal: nil, why: nil, request_id: "unknown")
         @sql = sql
-        @context = context
-        @role = role
-        @actor = actor
+        @context = if !context.nil?
+          context
+        elsif !principal.nil?
+          principal.context
+        else
+          {}
+        end
+        @role = !role.nil? ? role : (principal.nil? ? nil : principal.role)
+        @actor = !actor.nil? ? actor : (principal.nil? ? nil : principal.actor)
+        @acting_for = !acting_for.nil? ? acting_for : (principal.nil? ? nil : principal.acting_for)
         @why = why
         @request_id = request_id
       end
@@ -37,16 +43,31 @@ module SQLQL
       end
     end
 
-    # Transport-agnostic Query execution pipeline.
+    # Transport-agnostic Query & Command execution pipeline.
     # Rack, Rails, MCP, and future Spinel HTTP servers all delegate here.
     class Engine
-      def initialize(schema:, parser:, executor:, require_why: false, max_rows: nil, audit_logger: nil)
+      attr_reader :schema, :command_registry
+
+      def initialize(
+        schema:,
+        parser:,
+        executor:,
+        require_why: false,
+        max_rows: nil,
+        audit_logger: nil,
+        command_registry: nil,
+        command_executor: nil,
+        confirmation_store: nil
+      )
         @schema = schema
         @parser = parser
         @executor = executor
         @require_why = require_why
         @max_rows = max_rows
         @audit_logger = audit_logger
+        @command_registry = command_registry
+        @command_executor = command_executor
+        @confirmation_store = confirmation_store || ConfirmationStore.new
         @validator = Validator.new(allowed_tables: schema.table_names, parser: parser)
         @label_auth = LabelAuth.new(schema: schema)
       end
@@ -112,6 +133,7 @@ module SQLQL
           request_id: request.request_id,
           kind: :query,
           actor: request.actor,
+          acting_for: request.acting_for,
           why: request.why,
           statement: request.sql,
           tables: validation.referenced_tables,
@@ -120,6 +142,117 @@ module SQLQL
         @audit_logger.record(final_event) unless @audit_logger.nil?
 
         QueryResponse.new(status: 200, rows: rows, audit_event: final_event)
+      end
+
+      def approve_command(token:, approver:, approver_role: nil)
+        challenge = @confirmation_store.fetch(token)
+        if challenge.nil?
+          return ConfirmationCheckResult.new(valid: false, error: "invalid or already used confirmation token")
+        end
+
+        spec = @command_registry.nil? ? nil : @command_registry.fetch(challenge.command_name)
+        allowed_roles = spec.nil? ? nil : spec.approver_roles
+
+        @confirmation_store.approve(
+          token: token,
+          approver: approver,
+          approver_role: approver_role,
+          allowed_approver_roles: allowed_roles
+        )
+      end
+
+      def execute_command(request)
+        if @require_why && (request.why.nil? || request.why.strip.empty?)
+          return CommandResponse.new(status: 400, error: "why is required")
+        end
+
+        spec = @command_registry.nil? ? nil : @command_registry.fetch(request.name)
+        if spec.nil?
+          return CommandResponse.new(status: 404, error: "unknown command: #{request.name}")
+        end
+
+        unless spec.role_allowed?(request.role)
+          return CommandResponse.new(
+            status: 403,
+            error: "role '#{request.role}' is not authorized to execute command '#{spec.name}'"
+          )
+        end
+
+        arg_error = spec.validate_args(request.args)
+        unless arg_error.nil?
+          return CommandResponse.new(status: 400, error: arg_error)
+        end
+
+        normalized_args = spec.normalize_args(request.args)
+
+        if spec.requires_confirmation?
+          if request.confirmation_token.nil? || request.confirmation_token.strip.empty?
+            preview = spec.build_preview(normalized_args, request.context)
+            challenge = @confirmation_store.create(
+              command_name: spec.name,
+              args: normalized_args,
+              actor: request.actor,
+              role: request.role,
+              preview: preview,
+              ttl_seconds: spec.confirmation_ttl_seconds
+            )
+            return CommandResponse.new(
+              status: 202,
+              confirmation_required: true,
+              confirmation_token: challenge.token,
+              preview: preview
+            )
+          end
+
+          check = @confirmation_store.consume(
+            token: request.confirmation_token,
+            command_name: spec.name,
+            args: normalized_args,
+            actor: request.actor,
+            role: request.role,
+            require_separate_approval: spec.separate_approver?
+          )
+          unless check.valid?
+            return CommandResponse.new(status: 400, error: check.error)
+          end
+        end
+
+        audit_draft = AuditEvent.new(
+          request_id: request.request_id,
+          kind: :command,
+          actor: request.actor,
+          acting_for: request.acting_for,
+          why: request.why,
+          statement: spec.name
+        )
+
+        result = begin
+          spec.handler.execute_command(
+            spec: spec,
+            args: normalized_args,
+            context: request.context,
+            correlation_comment: audit_draft.sql_correlation_comment,
+            executor: @command_executor || @executor
+          )
+        rescue CommandInputError => e
+          return CommandResponse.new(status: 400, error: e.message)
+        rescue ExecutionError
+          return CommandResponse.new(status: 500, error: "command execution failed")
+        rescue StandardError
+          return CommandResponse.new(status: 500, error: "command execution failed")
+        end
+
+        final_event = AuditEvent.new(
+          request_id: request.request_id,
+          kind: :command,
+          actor: request.actor,
+          acting_for: request.acting_for,
+          why: request.why,
+          statement: spec.name
+        )
+        @audit_logger.record(final_event) unless @audit_logger.nil?
+
+        CommandResponse.new(status: 200, result: result, audit_event: final_event)
       end
     end
   end

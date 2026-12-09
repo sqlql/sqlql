@@ -1,0 +1,14 @@
+plugins:
+  - rubocop-spinelable
+
+AllCops:
+  NewCops: disable
+  TargetRubyVersion: 3.3
+
+Spinelable/Refusal:
+  Enabled: true
+  Command: spinel
+  Entry: script/spinel_core_entry.rb
+  Include:
+    - 'lib/sqlql/core/**/*.rb'
+    - 'script/spinel_core_entry.rb'

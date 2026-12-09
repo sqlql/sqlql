@@ -27,6 +27,12 @@ namespace :lint do
       abort "Spinelable lint failed with #{report.error_count} error(s)." if report.failed?
     end
   end
+
+  desc "Verify lib/sqlql/core against real Spinel compiler via rubocop-spinelable"
+  task :spinel do
+    sh "bundle", "exec", "rubocop", "--only", "Spinelable/Refusal", "--cache", "false",
+       "lib/sqlql/core", "script/spinel_core_entry.rb"
+  end
 end
 
 task default: [:test, "lint:spinelable"]
