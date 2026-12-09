@@ -1,6 +1,12 @@
-# SQLQL
+<p align="center">
+  <img src="docs/assets/sqlql-logo.jpg" alt="SQLQL" width="220" />
+</p>
 
-PostgreSQL-native **CQRS + Reactive + AI-ready Web Application Framework** in Ruby.
+<h1 align="center">SQLQL</h1>
+
+<p align="center">
+  PostgreSQL-native <strong>CQRS + Reactive + AI-ready Web Application Framework</strong> in Ruby.
+</p>
 
 SQLQL uses SQL itself as the API query language—wrapping client queries in AST-validated, CTE-sandboxed read views—while enforcing writes through `SECURITY DEFINER` stored procedures (or explicit Ruby commands in addon mode), streaming live changes via PostgreSQL CDC (`EMIT CHANGES`), and auto-exposing an auditable MCP server for AI agents.
 
