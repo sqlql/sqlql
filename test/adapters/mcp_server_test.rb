@@ -2,8 +2,10 @@
 
 require_relative "../test_helper"
 require "json"
+require "stringio"
 require "sqlql/adapters/pg_query/parser"
 require "sqlql/adapters/mcp/server"
+require "sqlql/adapters/mcp/stdio"
 
 class McpServerTest < Test::Unit::TestCase
   class StubExecutor
@@ -353,5 +355,29 @@ class McpServerTest < Test::Unit::TestCase
     )
     assert_true(forbidden_cmd["result"]["isError"])
     assert_match(/403/, forbidden_cmd["result"]["content"].first["text"])
+  end
+
+  def test_stdio_transport_processes_json_rpc_lines_and_skips_notifications
+    input = StringIO.new([
+      JSON.generate({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      JSON.generate({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.generate({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+    ].join("\n") + "\n")
+    output = StringIO.new
+
+    transport = SQLQL::Adapters::MCP::StdioTransport.new(
+      server: @server,
+      input: input,
+      output: output,
+      role: "support",
+      actor: "agent:local"
+    )
+
+    assert_equal(3, transport.run)
+    lines = output.string.lines.map { |l| JSON.parse(l) }
+    assert_equal(2, lines.length)
+    assert_equal(1, lines[0]["id"])
+    assert_equal(2, lines[1]["id"])
+    assert_equal(%w[describe_schema query run_command], lines[1]["result"]["tools"].map { |t| t["name"] })
   end
 end

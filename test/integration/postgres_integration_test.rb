@@ -38,9 +38,9 @@ class PostgresIntegrationTest < Test::Unit::TestCase
     def startup
       return unless pg_available?
 
-      @tmp_dir = Dir.mktmpdir("sqlql-pg-int-")
-      @data_dir = File.join(@tmp_dir, "data")
-      @sock_dir = File.join(@tmp_dir, "sock")
+      @tmp_dir = Dir.mktmpdir("sqp-", "/tmp")
+      @data_dir = File.join(@tmp_dir, "d")
+      @sock_dir = File.join(@tmp_dir, "s")
       @log_file = File.join(@tmp_dir, "postgres.log")
       FileUtils.mkdir_p(@sock_dir)
 

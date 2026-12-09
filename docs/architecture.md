@@ -94,17 +94,19 @@ CDC separates **Ingest** (capturing DB changes) from **Fanout** (pushing SSE/Web
 
 ## Implementation Roadmap (Phased MVP)
 
-- **Phase 1: Spinelable Core & Lint**
-  - Port and harden `sqlql-lab` core (`Quoting`, `Parser` interface, `Schema`, `Validator`, `LabelAuth`, `CTEBuilder`, `Audit`, `Engine`) into `lib/sqlql/core/` with zero metaprogramming.
-  - Ship `rake lint:spinelable` (Prism AST + core boundary checker) and integrate `rubocop_spinel`.
-- **Phase 2: CRuby Adapters + Addon Mode (MCP & Rails)**
+- **Phase 1: Spinelable Core & Lint** *(Completed)*
+  - `Quoting`, `Parser` interface, `Schema`, `Validator`, `LabelAuth`, `CTEBuilder`, `Audit`, `Engine` in `lib/sqlql/core/` with zero metaprogramming.
+  - `rake lint:spinelable` (Prism AST + core boundary checker) and `rubocop-spinelable` (`rake lint:spinel`).
+- **Phase 2: CRuby Adapters + Addon Mode (MCP & Rails)** *(Completed)*
   - `pg_query` / `pg` / `rack` adapters with `read_url` / `write_url` separation and `Why` audit logging.
-  - Auto-generated MCP server (`describe_schema`, `query`, `run_command`) + Rails mountable engine (`RubyCommand` support).
-- **Phase 3: Standalone CQRS & CDC**
-  - Block-arg `CommandDSL` + `SECURITY DEFINER` stored procedure compiler & deployer (`rds_superuser` compatible).
-  - `EMIT CHANGES` SSE server with `pg_notify` and `pg_logical` (`pgoutput`) adapters.
-- **Phase 4: Generator, Terraform & Typegen**
-  - `sqlql new` & `sqlql g deploy` (local `compose.yml` + GCP / AWS first, then Azure / Cloudflare).
-  - SQL + Schema type inference for TypeScript & Ruby clients.
-- **Phase 5: Spinel Native Target**
-  - Verify `lib/sqlql/core/` compilation directly with `matz/spinel` and build `libpq` / `libpg_query` FFI adapters.
+  - Auto-generated MCP server (`describe_schema`, `query`, `run_command`, HTTP + stdio) + Rails mountable adapter (`SchemaImporter`, `CurrentUserBridge`, `RubyCommand`).
+- **Phase 3: Standalone CQRS, Auth/WIF, Migrations & CDC** *(Completed)*
+  - Block-arg `CommandDSL` + `SECURITY DEFINER` stored procedure compiler & declarative `CommandSyncer` (`db sync`), Forward-only `Migrator` (`db migrate`).
+  - `Principal` + Inbound OIDC/WIF (`TrustPolicy`, `OIDCVerifier`, `BearerTokenAuthenticator`, separate-approver confirmation) + Outbound WIF (`IamTokenProvider` for AWS/GCP/Azure).
+  - `EMIT CHANGES` Live Query + `pg_notify` / `pg_logical` (`pgoutput` binary decoder) + `InMemoryBroker` + Rack SSE.
+- **Phase 4: Generator, Terraform & Typegen** *(Completed)*
+  - `sqlql new` & `sqlql g deploy` (local `compose.yml` + reusable Terraform modules for `aws`, `gcp`, `azure`, `cloudflare`).
+  - SQL + Schema type inference (`Core::TypeInferrer`) for TypeScript & Ruby RBS.
+- **Phase 5: Spinel Native Target** *(Completed)*
+  - Verified all 13 `lib/sqlql/core/` files directly with `matz/spinel` (`rubocop-spinelable` 0 offenses, `spinel-diff: same`).
+  - Built `lib/sqlql/adapters/spinel_ffi/` (`libpq` direct Spinel FFI executor + `libpg_query` JSON AST translator) and verified a standalone Spinel-compiled native binary executing against PostgreSQL 18.

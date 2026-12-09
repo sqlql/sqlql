@@ -2,35 +2,55 @@
 
 PostgreSQL-native **CQRS + Reactive + AI-ready Web Application Framework** in Ruby.
 
-SQLQL uses SQL itself as the API query language—wrapping client queries in AST-validated, CTE-sandboxed read views—while enforcing writes through `SECURITY DEFINER` stored procedures (or explicit Ruby commands in addon mode) and streaming live changes via PostgreSQL CDC (`EMIT CHANGES`).
+SQLQL uses SQL itself as the API query language—wrapping client queries in AST-validated, CTE-sandboxed read views—while enforcing writes through `SECURITY DEFINER` stored procedures (or explicit Ruby commands in addon mode), streaming live changes via PostgreSQL CDC (`EMIT CHANGES`), and auto-exposing an auditable MCP server for AI agents.
 
-## Two Modes, One Core
+## Two Modes, One Spinelable Core
 
 1. **Standalone Mode (`sqlql new`)**
-   Build full-stack PostgreSQL-native web applications with Query (CTE sandbox), Command (stored procedure compiler), Live Query (`EMIT CHANGES` via CDC), Type inference, and multi-cloud Terraform deployment generators (`aws`, `gcp`, `azure`, `cloudflare`).
-2. **Addon / Mountable Mode**
-   Mount SQLQL onto an existing Rails / Rack application as a safe, auditable AI Agent admin interface (HTTP + auto-generated MCP server) replacing hand-built admin panels.
+   Build full-stack PostgreSQL-native web applications with:
+   - **Safe Query Engine**: Scope-aware AST validation, per-request CTE sandboxes, column security labels (`public` / `internal` / `confidential` / `pii`), row-level policies, `statement_timeout`, `max_rows`, and `max_response_bytes`.
+   - **CQRS `CommandDSL` & Declarative `db sync`**: Block-argument Ruby DSL (zero `instance_eval`) compiling to `SECURITY DEFINER` PostgreSQL functions with locked `search_path`, `REVOKE FROM PUBLIC`, `GRANT EXECUTE`, and `P0001`–`P0099` domain error passthrough.
+   - **Forward-only Migrations (`db migrate`)**: Plain PostgreSQL `.sql` files with SHA-256 checksum verification, transactional DDL (`-- sqlql:no-transaction` for `CONCURRENTLY`), and `schema.sql` snapshots.
+   - **Live Query (`EMIT CHANGES`)**: Tenant-isolated Server-Sent Events (SSE) backed by `pg_notify` or `pg_logical` (`pgoutput` binary decoder) + pluggable fanout broker.
+   - **Zero-secret Auth & WIF**: `Core::Principal` + `TrustPolicy` with Inbound OIDC/WIF (`OIDCVerifier` JWKS RS256/ES256, GitHub Actions / GCP / K8s) and Outbound WIF passwordless DB auth (AWS RDS SigV4, GCP Cloud SQL IAM, Azure Entra ID).
+   - **Typed Clients & Multi-Cloud Terraform**: TypeScript / RBS type inference (`Core::TypeInferrer`) and reusable Terraform modules for `aws`, `gcp`, `azure`, and `cloudflare` (`sqlql g deploy`).
+   - **Spinel Native Target**: `lib/sqlql/core/` compiles cleanly with [`matz/spinel`](https://github.com/matz/spinel) (`spinel diff: same`) and links `libpq` directly via `lib/sqlql/adapters/spinel_ffi/libpq.rb`.
 
-## Key Principles
+2. **Addon / Mountable Mode (`SQLQL::Adapters::Rails::Mount`)**
+   Mount SQLQL onto an existing Rails / Rack application to replace hand-built admin panels:
+   - `SchemaImporter` auto-excludes credentials (`password_digest`, etc.) and auto-labels PII (`email`, `phone`, `ssn`, etc.).
+   - `CurrentUserBridge` bridges existing Rails/Warden/Devise authentication to `Core::Principal`.
+   - Exposes HTTP (`/`, `/commands/:name`) + auto-generated MCP server (`/mcp` HTTP & `StdioTransport`) with `describe_schema`, `query`, and `run_command` (supporting two-step confirmation & separate-approver Human-in-the-loop).
 
-- **PostgreSQL-native**: First-class support for PostgreSQL and managed PostgreSQL (Amazon RDS / Aurora, Cloud SQL, Azure Flexible Server, Hyperdrive + external PG).
-- **Spinelable Core**: `lib/sqlql/core/` avoids dynamic metaprogramming so the core stays compatible with both CRuby and AOT compilation via [`matz/spinel`](https://github.com/matz/spinel).
-- **Auditable by Default (`Why`)**: Clients and AI agents attach execution intent (`why`) to queries and commands for structured audit logs and PostgreSQL query correlation.
+## Quick CLI Commands
+
+```bash
+bundle exec sqlql new my_blog
+bundle exec sqlql g deploy --cloud=aws --cdc=pg_logical
+bundle exec sqlql db migrate --dir=db/migrations --url="$DATABASE_URL"
+bundle exec sqlql db sync --commands=db/commands --prune --url="$DATABASE_URL"
+bundle exec sqlql lint
+```
+
+## Verification & Development
+
+```bash
+bundle install
+
+# Unit tests + Real PostgreSQL 18 E2E + Spinel native libpq binary test + Spinelable AST lint
+bundle exec rake
+
+# Real Spinel compiler verification via bash0C7/rubocop-spinelable (requires `spinel` on PATH)
+bundle exec rake lint:spinel
+```
 
 ## Documentation
 
 - [docs/vision.md](docs/vision.md) — Concept, use cases, and core pillars
 - [docs/architecture.md](docs/architecture.md) — Module boundaries, CQRS/CDC/Cloud design, and roadmap
-- [docs/spinelable.md](docs/spinelable.md) — Spinelable coding conventions and lint rules
+- [docs/spinelable.md](docs/spinelable.md) — Spinelable coding conventions and two-layer verification
+- [docs/journal/2026-12-04-phase2-and-design-notes.md](docs/journal/2026-12-04-phase2-and-design-notes.md) — Design notes (Auth/WIF, CommandDSL, Forward-only migrations)
 - [AGENTS.md](AGENTS.md) — Development workflow and contributor/agent guidelines
-
-## Development
-
-```bash
-bundle install
-bundle exec rake test
-bundle exec rake lint:spinelable
-```
 
 ## License
 
