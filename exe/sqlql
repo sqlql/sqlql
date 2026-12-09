@@ -2,33 +2,6 @@
 # frozen_string_literal: true
 
 $LOAD_PATH.unshift(File.expand_path("../lib", __dir__))
-require "sqlql/version"
-require "sqlql/cli/spinelable_linter"
+require "sqlql/cli/app"
 
-command = ARGV.shift
-
-case command
-when "version", "-v", "--version"
-  puts "sqlql #{SQLQL::VERSION}"
-when "lint"
-  targets = ARGV.empty? ? Dir.glob("lib/sqlql/core/**/*.rb").sort : ARGV
-  linter = SQLQL::CLI::SpinelableLinter.new
-  report = linter.lint_files(targets)
-  if report.violations.empty?
-    puts "Spinelable lint passed (#{targets.length} files checked)."
-  else
-    report.violations.each do |v|
-      puts "#{v.path}:#{v.line}: [#{v.severity}] #{v.rule} - #{v.message}"
-    end
-    exit(1) if report.failed?
-  end
-else
-  puts <<~USAGE
-    Usage: sqlql <command> [options]
-
-    Commands:
-      version   Show SQLQL version
-      lint      Run Spinelable static & boundary lint on target Ruby files
-  USAGE
-  exit(command.nil? || command == "-h" || command == "--help" ? 0 : 1)
-end
+exit(SQLQL::CLI::App.new.run(ARGV))
