@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-10
+
+### Fixed
+- `sqlql new`: Grant `USAGE ON SCHEMA public, app`, `SELECT` on `public.posts`, and `USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public` to `sqlql_writer` so scaffolded `SECURITY DEFINER` commands execute cleanly ([#1](https://github.com/sqlql/sqlql/issues/1)).
+- `sqlql new` & `CommandDSL`: Set `c.language :sql` on scaffolded `create_post` command and add `returning_into` / `returning(..., into:)` to `InsertBuilder`, `UpdateBuilder`, and `DeleteBuilder` for PL/pgSQL functions ([#2](https://github.com/sqlql/sqlql/issues/2)).
+- `sqlql lint`: Auto-scope `Spinelable/CoreBoundary` external `require` checks to `lib/sqlql/core/` paths so user apps do not hit false positives, and add `--[no-]core-boundary` flag ([#3](https://github.com/sqlql/sqlql/issues/3)).
+- `sqlql new`: Remove `eval`/`binding` from scaffolded `app.rb` (using `Commands.create_post` + `require_relative` so `sqlql lint` passes cleanly) and wire `capture_write_lsn: true`, `executor: EXECUTOR`, and opt-in `SQLQL_DEV_TOKEN` dev authentication ([#4](https://github.com/sqlql/sqlql/issues/4)).
+
+### Changed
+- `sqlql new`: Print concise `Next steps` after scaffolding and relax `Gemfile` `puma` constraint to `>= 6.4` ([#5](https://github.com/sqlql/sqlql/issues/5)).
+- `Adapters::Pg::Migrator#dump_schema`: Normalize PostgreSQL 18 `pg_dump` randomized `\restrict` / `\unrestrict` directives by default (`normalize: true`) for deterministic `db/schema.sql` diffs ([#5](https://github.com/sqlql/sqlql/issues/5)).
+
 ## [0.1.0] - 2026-12-10
 
 ### Changed
