@@ -42,5 +42,22 @@ jobs:
         with:
           ruby-version: "3.4"
 
-      - name: Build and push gem via RubyGems Trusted Publishing (OIDC)
-        uses: rubygems/release-gem@v1
+      - name: Configure RubyGems OIDC Trusted Publishing credentials
+        uses: rubygems/configure-rubygems-credentials@v2
+        with:
+          owner: "67439"
+
+      - name: Build and push gem to RubyGems.org
+        run: |
+          gem build sqlql.gemspec
+          gem push sqlql-*.gem
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FLAGS="--generate-notes"
+          if [[ "${GITHUB_REF_NAME}" =~ (alpha|beta|rc|pre|-) ]]; then
+            FLAGS="${FLAGS} --prerelease"
+          fi
+          gh release create "${GITHUB_REF_NAME}" sqlql-*.gem ${FLAGS}
