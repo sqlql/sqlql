@@ -136,6 +136,7 @@ module SQLQL
           @assignments = []
           @where_clause = nil
           @returning_clause = nil
+          @returning_into = nil
         end
 
         def set(col_or_hash, expr = nil)
@@ -156,9 +157,14 @@ module SQLQL
           self
         end
 
-        def returning(expr)
+        def returning(expr, into: nil)
           @returning_clause = expr.to_s
+          @returning_into = into.nil? ? nil : into.to_s
           self
+        end
+
+        def returning_into(expr, var_ref)
+          returning(expr, into: var_ref)
         end
 
         def to_sql
@@ -167,7 +173,10 @@ module SQLQL
           target = @schema.nil? ? "\"#{@table}\"" : "\"#{@schema}\".\"#{@table}\""
           sql = +"UPDATE #{target} SET #{@assignments.join(', ')}"
           sql << " WHERE #{@where_clause}" unless @where_clause.nil? || @where_clause.empty?
-          sql << " RETURNING #{@returning_clause}" unless @returning_clause.nil? || @returning_clause.empty?
+          unless @returning_clause.nil? || @returning_clause.empty?
+            sql << " RETURNING #{@returning_clause}"
+            sql << " INTO #{@returning_into}" unless @returning_into.nil? || @returning_into.empty?
+          end
           sql << ";"
           sql
         end
@@ -183,6 +192,7 @@ module SQLQL
           @exprs = []
           @on_conflict_clause = nil
           @returning_clause = nil
+          @returning_into = nil
         end
 
         def values(hash)
@@ -199,9 +209,14 @@ module SQLQL
           self
         end
 
-        def returning(expr)
+        def returning(expr, into: nil)
           @returning_clause = expr.to_s
+          @returning_into = into.nil? ? nil : into.to_s
           self
+        end
+
+        def returning_into(expr, var_ref)
+          returning(expr, into: var_ref)
         end
 
         def to_sql
@@ -210,7 +225,10 @@ module SQLQL
           target = @schema.nil? ? "\"#{@table}\"" : "\"#{@schema}\".\"#{@table}\""
           sql = +"INSERT INTO #{target} (#{@columns.join(', ')}) VALUES (#{@exprs.join(', ')})"
           sql << " ON CONFLICT #{@on_conflict_clause}" unless @on_conflict_clause.nil? || @on_conflict_clause.empty?
-          sql << " RETURNING #{@returning_clause}" unless @returning_clause.nil? || @returning_clause.empty?
+          unless @returning_clause.nil? || @returning_clause.empty?
+            sql << " RETURNING #{@returning_clause}"
+            sql << " INTO #{@returning_into}" unless @returning_into.nil? || @returning_into.empty?
+          end
           sql << ";"
           sql
         end
@@ -224,6 +242,7 @@ module SQLQL
           @table = table.to_s
           @where_clause = nil
           @returning_clause = nil
+          @returning_into = nil
         end
 
         def where(condition)
@@ -231,16 +250,24 @@ module SQLQL
           self
         end
 
-        def returning(expr)
+        def returning(expr, into: nil)
           @returning_clause = expr.to_s
+          @returning_into = into.nil? ? nil : into.to_s
           self
+        end
+
+        def returning_into(expr, var_ref)
+          returning(expr, into: var_ref)
         end
 
         def to_sql
           target = @schema.nil? ? "\"#{@table}\"" : "\"#{@schema}\".\"#{@table}\""
           sql = +"DELETE FROM #{target}"
           sql << " WHERE #{@where_clause}" unless @where_clause.nil? || @where_clause.empty?
-          sql << " RETURNING #{@returning_clause}" unless @returning_clause.nil? || @returning_clause.empty?
+          unless @returning_clause.nil? || @returning_clause.empty?
+            sql << " RETURNING #{@returning_clause}"
+            sql << " INTO #{@returning_into}" unless @returning_into.nil? || @returning_into.empty?
+          end
           sql << ";"
           sql
         end

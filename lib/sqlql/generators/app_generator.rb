@@ -74,7 +74,7 @@ module SQLQL
             END $$;
 
             CREATE SCHEMA IF NOT EXISTS app;
-            GRANT USAGE ON SCHEMA public, app TO sqlql_reader, sqlql_app;
+            GRANT USAGE ON SCHEMA public, app TO sqlql_reader, sqlql_app, sqlql_writer;
           SQL
           "db/migrations/202612090001_create_posts.sql" => <<~SQL,
             CREATE TABLE IF NOT EXISTS public.posts (
@@ -86,7 +86,8 @@ module SQLQL
             );
 
             GRANT SELECT ON public.posts TO sqlql_reader;
-            GRANT INSERT, UPDATE, DELETE ON public.posts TO sqlql_writer;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON public.posts TO sqlql_writer;
+            GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO sqlql_writer;
           SQL
           "db/commands/create_post.rb" => <<~RUBY,
             # frozen_string_literal: true
@@ -94,6 +95,7 @@ module SQLQL
             SQLQL::Core::CommandDSL.define(:create_post) do |c|
               c.description "Create a new post"
               c.schema "app"
+              c.language :sql
               c.allowed_roles %w[member admin]
 
               title = c.arg :title, :text, description: "Post title"

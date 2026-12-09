@@ -20,6 +20,16 @@ class GeneratorsAndCliTest < Test::Unit::TestCase
       assert_true(File.exist?(File.join(dir, "my_blog", "db/commands/create_post.rb")))
       assert_true(File.exist?(File.join(dir, "my_blog", "app.rb")))
       assert_true(File.exist?(File.join(dir, "my_blog", "config.ru")))
+
+      roles_sql = File.read(File.join(dir, "my_blog", "db/init/00_roles.sql"))
+      assert_includes(roles_sql, "GRANT USAGE ON SCHEMA public, app TO sqlql_reader, sqlql_app, sqlql_writer;")
+
+      migration_sql = File.read(File.join(dir, "my_blog", "db/migrations/202612090001_create_posts.sql"))
+      assert_includes(migration_sql, "GRANT SELECT, INSERT, UPDATE, DELETE ON public.posts TO sqlql_writer;")
+      assert_includes(migration_sql, "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO sqlql_writer;")
+
+      create_post_rb = File.read(File.join(dir, "my_blog", "db/commands/create_post.rb"))
+      assert_includes(create_post_rb, "c.language :sql")
     end
   end
 

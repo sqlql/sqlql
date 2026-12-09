@@ -157,6 +157,44 @@ class CoreCommandDslTest < Test::Unit::TestCase
     assert_equal("cmd_create_comment", executor.calls.first[:function_name])
   end
 
+  def test_compiles_plpgsql_returning_into_for_insert_update_and_delete
+    compiled = SQLQL::Core::CommandDSL.define(:upsert_and_audit) do |c|
+      c.schema "app"
+      c.returns :jsonb
+
+      title = c.arg :title, :text
+      user_id = c.ctx :user_id, :bigint
+      created = c.var :created, :jsonb
+      updated_id = c.var :updated_id, :bigint
+      deleted_id = c.var :deleted_id, :bigint
+
+      c.insert_into :posts do |i|
+        i.values({ user_id: user_id, title: title })
+        i.returning_into "jsonb_build_object('id', id, 'title', title)", created
+      end
+
+      c.update :posts do |u|
+        u.set({ title: title })
+        u.where "user_id = #{user_id}"
+        u.returning_into "id", updated_id
+      end
+
+      c.delete_from :drafts do |d|
+        d.where "user_id = #{user_id}"
+        d.returning "id", into: deleted_id
+      end
+
+      c.return_expr created
+    end
+
+    sql = compiled.to_sql(owner: "sqlql_writer", app_role: "sqlql_app")
+    assert_match(/LANGUAGE plpgsql/, sql)
+    assert_match(/INSERT INTO "public"\."posts" \(user_id, title\) VALUES \(p_ctx_user_id, p_title\) RETURNING jsonb_build_object\('id', id, 'title', title\) INTO v_created;/, sql)
+    assert_match(/UPDATE "public"\."posts" SET title = p_title WHERE user_id = p_ctx_user_id RETURNING id INTO v_updated_id;/, sql)
+    assert_match(/DELETE FROM "public"\."drafts" WHERE user_id = p_ctx_user_id RETURNING id INTO v_deleted_id;/, sql)
+    assert_match(/RETURN v_created;/, sql)
+  end
+
   def test_rejects_unsafe_identifiers_and_errcodes
     assert_raise(ArgumentError) do
       SQLQL::Core::CommandDSL.define("bad;name") { |_c| nil }
