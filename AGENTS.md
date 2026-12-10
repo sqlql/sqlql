@@ -70,4 +70,4 @@ examples/        # Runnable showcases (not packaged in the gem), e.g. examples/f
 - `examples/fluxpinel/run.sh` needs a local `matz/spinel` checkout with `make && make fluxpinel` built (`SPINEL_DIR`). It is not run by `rake` or CI.
 - `examples/fluxpinel/kernel.rb`'s `MiniSqlParser` is a demo-only SQL subset parser. Never treat it as a security boundary or move it into `lib/`; production parsing is `pg_query` only.
 - Values crossing the Fluxpinel AOT ⇄ interpreter boundary (`KERNEL_ENTRIES`) must be scalars / strings / arrays; keep entry signatures annotated with `#:` RBS comments.
-- Benchmarks in docs must be numbers measured in the same session. This machine's rbenv Rubies are built without YJIT (no `rustc` at build time); for YJIT comparisons use the keg-only Homebrew Ruby at `/opt/homebrew/opt/ruby/bin/ruby --yjit`.
+- Benchmarks in docs must be numbers measured in the same session. rbenv's Ruby 4.0.10 on this machine has YJIT (rebuilt 2026-12-11; 3.3.14 / 3.4.13 do not). `rbenv install --force` wipes that version's gems: reinstall the `bundler` version in `Gemfile.lock` and run `bundle install` afterwards.

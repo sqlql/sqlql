@@ -6,9 +6,9 @@ This example demonstrates why [**Fluxpinel**](https://github.com/matz/spinel/tre
 
 | Approach | Dynamic DSL (`instance_eval`, `method_missing`, `define_method`) | App/policy swap without recompiling | AOT-compiled core, fast cold start | One native executable |
 | --- | :---: | :---: | :---: | :---: |
-| **CRuby 4.0** | Yes | Yes | No (48 ms cold start, 26.7 MB RSS; YJIT does not change either) | No |
+| **CRuby 4.0** | Yes | Yes | No (52 ms cold start, 29.9 MB RSS; YJIT does not improve either) | No |
 | **Pure Spinel AOT** | **Refused** (`unsupported call: define_method`) | **No** (must recompile) | Yes | Yes |
-| **Fluxpinel (`sqlql-flux`)** | **Yes** | **Yes** | **Yes (6.4 ms cold start, 10.1 MB RSS)** | **Yes (5.7 MB)** |
+| **Fluxpinel (`sqlql-flux`)** | **Yes** | **Yes** | **Yes (6.2 ms cold start, 10.1 MB RSS)** | **Yes (5.7 MB)** |
 
 SQLQL's architecture already separates its **Spinelable Core** (`lib/sqlql/core/`) from outer dynamic application code. With **Fluxpinel**, we compile the real `lib/sqlql/core/` (`Schema`, `LabelPolicy`, `LabelAuth`, `Validator`, `CTEBuilder`, `Quoting`, `CommandDSL`, `Engine`, `TypeInferrer`) to native machine code while keeping Fluxpinel's Ruby interpreter embedded inside the exact same binary:
 
@@ -38,22 +38,21 @@ SQLQL's architecture already separates its **Spinelable Core** (`lib/sqlql/core/
 
 ## Measured Results
 
-Apple Silicon arm64, macOS 27.2, Ruby 4.0.10, `matz/spinel` `c37cf0644`, 2026-12-10.
+Apple Silicon arm64, macOS 27.2, Ruby 4.0.10 (rbenv build with YJIT), `matz/spinel` `c37cf0644`, 2026-12-11.
 All runtimes execute the **same Ruby source** (`kernel.rb` + `dsl.rb` + `apps/blog.rb`); CRuby uses Fluxpinel's `fluxpinel_cruby` shim.
-The CRuby columns use the Homebrew build of Ruby 4.0.10, with and without `--yjit`.
 
 | Workload | CRuby (no JIT) | CRuby `--yjit` | `sqlql-flux` | vs no JIT | vs YJIT |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| AOT policy (`users JOIN articles`, 200k queries) | 8,316 q/s (120.3 µs/q) | 13,444 q/s (74.4 µs/q) | **13,768 q/s (72.6 µs/q)** | 1.66× | **1.02×** |
-| Dynamic Ruby proc policy (`posts`, 200k queries, interpreter callback on every query) | 14,036 q/s (71.3 µs/q) | 23,759 q/s (42.1 µs/q) | **28,233 q/s (35.4 µs/q)** | 2.01× | **1.19×** |
-| Cold start (`demo`, median of 15 runs) | 48.3 ms | 50.2 ms | **6.4 ms** | 7.5× | **7.8×** |
-| Peak RSS (`demo`) | 26.7 MB | 27.5 MB | **10.1 MB** | 2.6× smaller | **2.7× smaller** |
+| AOT policy (`users JOIN articles`, 200k queries) | 8,586 q/s (116.5 µs/q) | 14,035 q/s (71.3 µs/q) | 13,742 q/s (72.8 µs/q) | 1.60× | **0.98×** |
+| Dynamic Ruby proc policy (`posts`, 200k queries, interpreter callback on every query) | 14,517 q/s (68.9 µs/q) | 24,983 q/s (40.0 µs/q) | **28,050 q/s (35.7 µs/q)** | 1.93× | **1.12×** |
+| Cold start (`demo`, median of 15 runs) | 52.3 ms | 55.6 ms | **6.2 ms** | 8.4× | **9.0×** |
+| Peak RSS (`demo`) | 29.9 MB | 30.5 MB | **10.1 MB** | 3.0× smaller | **3.0× smaller** |
 
-Throughput figures are the better of two runs per runtime; the runs agreed within 3%. A 50k-query run gives the same ratios, so YJIT warm-up is not what separates them.
+Throughput figures are the better of two runs per runtime; the runs agreed within 2%. The Homebrew build of Ruby 4.0.10 gave the same picture (1.02× and 1.19× vs its YJIT).
 
 ### What these numbers do and do not show
 
-- **Steady-state throughput is roughly a tie with YJIT.** On the pure-AOT path `sqlql-flux` is within noise of YJIT (1.02×); it is about 1.2× ahead when every query calls back into an interpreted proc. If you only care about a long-running server's throughput, YJIT already gets you there. What Fluxpinel adds is the 7.8× faster cold start and 2.7× smaller footprint, which YJIT does not improve.
+- **Steady-state throughput is a tie with YJIT.** On the pure-AOT path YJIT is marginally ahead (`sqlql-flux` is 0.98×, within run-to-run noise); `sqlql-flux` is about 1.1× ahead when every query calls back into an interpreted proc. If you only care about a long-running server's throughput, YJIT already gets you there. What Fluxpinel adds is the 9× faster cold start and 3× smaller footprint, which YJIT does not improve.
 - **No database.** `CapturingExecutor` records the rewritten SQL instead of running it. The benchmark measures parse → validate → label auth → CTE rewrite only. In a real deployment PostgreSQL round-trip time dominates, so the throughput win matters far less than the cold-start and memory win.
 - **Toy SQL parser.** `MiniSqlParser` in `kernel.rb` is a hand-written, demo-only subset parser that feeds real `SQLQL::Core::Parser` AST nodes to the real `Validator` / `LabelAuth` / `CTEBuilder`. It is **not** a security boundary: production SQLQL parses with `pg_query` (libpg_query). A production `sqlql-flux` needs the Spinel `libpg_query` FFI adapter, which does not exist yet. Much of the per-query time above is this parser.
 - **Not fully self-contained.** The executable dynamically links `libffi` and OpenSSL, and loads `dsl.rb` from its source path at startup.
