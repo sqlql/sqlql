@@ -55,6 +55,7 @@ bundle exec rake lint:spinel
 - [docs/vision.md](docs/vision.md) — Concept, use cases, and core pillars
 - [docs/architecture.md](docs/architecture.md) — Module boundaries, CQRS/CDC/Cloud design, and roadmap
 - [docs/spinelable.md](docs/spinelable.md) — Spinelable coding conventions and two-layer verification
+- [examples/fluxpinel/](examples/fluxpinel/) — Fluxpinel showcase: the unmodified `lib/sqlql/core/` AOT-compiled by Spinel, driven by a dynamic Ruby DSL in the same executable (measured vs CRuby)
 - [docs/journal/2026-12-04-phase2-and-design-notes.md](docs/journal/2026-12-04-phase2-and-design-notes.md) — Design notes (Auth/WIF, CommandDSL, Forward-only migrations)
 - [AGENTS.md](AGENTS.md) — Development workflow and contributor/agent guidelines
 

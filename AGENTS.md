@@ -62,4 +62,12 @@ lib/sqlql/
 terraform/       # Reusable multi-cloud Terraform modules (aws, google_cloud, azure, cloudflare)
 docs/            # Design & protocol specifications
 test/            # test-unit test suite
+examples/        # Runnable showcases (not packaged in the gem), e.g. examples/fluxpinel
 ```
+
+## Notes for Future Sessions
+
+- `examples/fluxpinel/run.sh` needs a local `matz/spinel` checkout with `make && make fluxpinel` built (`SPINEL_DIR`). It is not run by `rake` or CI.
+- `examples/fluxpinel/kernel.rb`'s `MiniSqlParser` is a demo-only SQL subset parser. Never treat it as a security boundary or move it into `lib/`; production parsing is `pg_query` only.
+- Values crossing the Fluxpinel AOT ⇄ interpreter boundary (`KERNEL_ENTRIES`) must be scalars / strings / arrays; keep entry signatures annotated with `#:` RBS comments.
+- Benchmarks in docs must be numbers measured in the same session; this machine's rbenv Rubies are all built without YJIT, so do not claim YJIT comparisons.
