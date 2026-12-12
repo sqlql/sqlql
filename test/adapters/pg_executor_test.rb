@@ -267,4 +267,39 @@ class PgExecutorTest < Test::Unit::TestCase
     assert(write_conn.executed.any? { |s| s.include?("SET TRANSACTION READ ONLY") })
     assert(write_conn.executed.any? { |s| s.include?("SELECT JSON_AGG(t)") })
   end
+
+  def test_last_write_lsn_is_local_to_the_calling_fiber
+    conn = FakeConnection.new(url: "shared", query_result: FakeResult.new(scalar: "0/ABC"))
+    executor = SQLQL::Adapters::Pg::Executor.new(connection: conn, capture_write_lsn: true)
+    executor.execute_procedure(schema: "app", function_name: "ping")
+    assert_nil(Fiber.new { executor.last_write_lsn }.resume)
+    assert_equal("0/ABC", executor.last_write_lsn)
+  end
+
+  def test_query_and_command_cannot_overlap_on_a_shared_connection
+    conn = FakeConnection.new(url: "shared")
+    executor = SQLQL::Adapters::Pg::Executor.new(connection: conn)
+    entered = Queue.new
+    release = Queue.new
+    conn.define_singleton_method(:exec) do |sql|
+      if sql == "SELECT 1"
+        entered << true
+        release.pop
+      end
+      super(sql)
+    end
+
+    reader = Thread.new { executor.execute("SELECT 1") }
+    assert(entered.pop(timeout: 2))
+    writer = Thread.new { executor.execute_procedure(schema: "app", function_name: "ping") }
+    Thread.pass while writer.status == "run"
+    release << true
+    reader.value
+    writer.value
+    assert_equal(%w[BEGIN COMMIT BEGIN COMMIT], conn.executed.grep(/BEGIN|COMMIT/))
+  ensure
+    release.close
+    reader&.join
+    writer&.join
+  end
 end

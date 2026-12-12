@@ -15,7 +15,7 @@ module SQLQL
         IDENTIFIER_PATTERN = /\A[a-zA-Z_][a-zA-Z0-9_]*\z/
         LSN_PATTERN = /\A[0-9A-Fa-f]+\/[0-9A-Fa-f]+\z/
 
-        attr_reader :read_url, :write_url, :statement_timeout_ms, :last_write_lsn
+        attr_reader :read_url, :write_url, :statement_timeout_ms
 
         def initialize(
           url: nil,
@@ -50,11 +50,16 @@ module SQLQL
           @statement_timeout_ms = statement_timeout_ms
           @read_only = read_only
           @capture_write_lsn = capture_write_lsn
-          @last_write_lsn = nil
+          @write_lsns = ObjectSpace::WeakKeyMap.new
           @connection_factory = connection_factory || ->(conn_url) { ::PG.connect(conn_url) }
           @owned_read_connection = nil
           @owned_write_connection = nil
           @mutex = Mutex.new
+        end
+
+        # Rack reads this after the transaction lock has been released.
+        def last_write_lsn
+          @mutex.synchronize { @write_lsns[Fiber.current] }
         end
 
         def with_min_lsn(min_lsn)
@@ -67,11 +72,13 @@ module SQLQL
 
         def execute(sql, min_lsn: nil)
           effective_min_lsn = min_lsn || Thread.current[:sqlql_min_lsn]
-          conn = obtain_read_connection_for_lsn(effective_min_lsn)
-          result = conn.transaction do |tx|
-            tx.exec("SET TRANSACTION READ ONLY") if @read_only
-            apply_statement_timeout(tx)
-            tx.exec(sql)
+          result = @mutex.synchronize do
+            conn = obtain_read_connection_for_lsn(effective_min_lsn)
+            conn.transaction do |tx|
+              tx.exec("SET TRANSACTION READ ONLY") if @read_only
+              apply_statement_timeout(tx)
+              tx.exec(sql)
+            end
           end
 
           parse_json_agg_result(result)
@@ -97,15 +104,17 @@ module SQLQL
           end
           sql = %(#{prefix}SELECT * FROM "#{schema_str}"."#{func_str}"(#{placeholders}))
 
-          conn = obtain_write_connection
-          result = conn.transaction do |tx|
-            apply_statement_timeout(tx)
-            res = tx.exec_params(sql, params)
-            if @capture_write_lsn
-              lsn_res = tx.exec("SELECT pg_current_wal_lsn()::text")
-              @last_write_lsn = lsn_res.ntuples > 0 ? lsn_res.getvalue(0, 0) : nil
+          result = @mutex.synchronize do
+            conn = obtain_write_connection
+            conn.transaction do |tx|
+              apply_statement_timeout(tx)
+              res = tx.exec_params(sql, params)
+              if @capture_write_lsn
+                lsn_res = tx.exec("SELECT pg_current_wal_lsn()::text")
+                @write_lsns[Fiber.current] = lsn_res.ntuples > 0 ? lsn_res.getvalue(0, 0) : nil
+              end
+              res
             end
-            res
           end
 
           result.to_a
@@ -150,26 +159,22 @@ module SQLQL
         def obtain_read_connection
           return @external_read_connection unless @external_read_connection.nil?
 
-          @mutex.synchronize do
-            @owned_read_connection ||= @connection_factory.call(resolve_url(@read_url, @read_password_provider))
-            if shared_url? && @owned_write_connection.nil?
-              @owned_write_connection = @owned_read_connection
-            end
-            @owned_read_connection
+          @owned_read_connection ||= @connection_factory.call(resolve_url(@read_url, @read_password_provider))
+          if shared_url? && @owned_write_connection.nil?
+            @owned_write_connection = @owned_read_connection
           end
+          @owned_read_connection
         end
 
         def obtain_write_connection
           return @external_write_connection unless @external_write_connection.nil?
 
-          @mutex.synchronize do
-            if shared_url? && !@owned_read_connection.nil?
-              @owned_write_connection ||= @owned_read_connection
-            else
-              @owned_write_connection ||= @connection_factory.call(resolve_url(@write_url, @write_password_provider))
-            end
-            @owned_write_connection
+          if shared_url? && !@owned_read_connection.nil?
+            @owned_write_connection ||= @owned_read_connection
+          else
+            @owned_write_connection ||= @connection_factory.call(resolve_url(@write_url, @write_password_provider))
           end
+          @owned_write_connection
         end
 
         def resolve_url(base_url, password_provider)
