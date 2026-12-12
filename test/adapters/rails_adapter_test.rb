@@ -112,6 +112,11 @@ class RailsAdapterTest < Test::Unit::TestCase
     assert_equal(200, q_res.status)
     assert_equal([{ "id" => 1, "name" => "Alice" }], JSON.parse(q_res.body))
 
+    query = mock.request("QUERY", "/", "fake.current_user" => human_user, "CONTENT_TYPE" => "application/sql", input: "SELECT id, name FROM users")
+    assert_equal(200, query.status)
+    assert_equal(q_res.body, query.body)
+    assert_equal(405, mock.request("QUERY", "/mcp").status)
+
     # Human Rails session RubyCommand
     cmd_res = mock.post(
       "/commands/cancel_order",

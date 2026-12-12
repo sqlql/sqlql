@@ -8,7 +8,8 @@ require "sqlql/adapters/rack/app"
 require "sqlql/adapters/rack/sse"
 
 class RackSseTest < Test::Unit::TestCase
-  def test_post_sqlql_with_emit_changes_streams_sse_snapshot_and_updates
+  data("POST" => "POST", "QUERY" => "QUERY")
+  def test_sqlql_with_emit_changes_streams_sse_snapshot_and_updates(method)
     rows = [{ "id" => 1, "title" => "Initial" }]
     executor = Object.new
     executor.define_singleton_method(:execute) { |_sql| rows.map { |r| r.dup } }
@@ -32,7 +33,8 @@ class RackSseTest < Test::Unit::TestCase
     # Trigger a change on a background thread once initial snapshot is read
     env = Rack::MockRequest.env_for(
       "/sqlql",
-      method: "POST",
+      method: method,
+      "CONTENT_TYPE" => "application/sql",
       "HTTP_X_REQUEST_ID" => "req-sse-1",
       input: "SELECT id, title FROM posts EMIT CHANGES"
     )

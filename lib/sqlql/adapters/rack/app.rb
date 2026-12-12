@@ -11,10 +11,12 @@ module SQLQL
     module Rack
       # Thin Rack 3 compatible HTTP adapter delegating to SQLQL::Core::Engine.
       # Endpoints:
-      #   POST <path>                 - Execute a SQLQL Query
+      #   QUERY or POST <path>        - Execute a SQLQL Query
       #   POST <path>/commands/<name> - Execute a registered SQLQL Command
       class App
         CONTENT_TYPE_JSON = "application/json; charset=utf-8"
+        QUERY_METHODS = %w[QUERY POST].freeze
+        QUERY_MEDIA_TYPES = %w[application/sql application/json text/plain].freeze
 
         def initialize(
           engine:,
@@ -53,9 +55,9 @@ module SQLQL
           end
 
           if req_path == @path
-            return method_not_allowed(request_id) unless method == "POST"
+            return method_not_allowed(request_id, QUERY_METHODS.join(", ")) unless QUERY_METHODS.include?(method)
 
-            handle_query(env, request_id)
+            handle_query(env, request_id, method)
           elsif req_path.start_with?(@commands_prefix) && req_path.length > @commands_prefix.length
             return method_not_allowed(request_id) unless method == "POST"
 
@@ -70,11 +72,16 @@ module SQLQL
 
         private
 
-        def handle_query(env, request_id)
+        def handle_query(env, request_id, method)
           auth = authenticate(env)
           return json_error(401, "unauthorized", request_id) if auth.nil?
 
-          parsed = parse_query_body(env)
+          media_type = env["CONTENT_TYPE"].to_s.partition(";").first.strip.downcase
+          if method == "QUERY" && !QUERY_MEDIA_TYPES.include?(media_type)
+            return json_error(415, "unsupported or missing query content type", request_id)
+          end
+
+          parsed = parse_query_body(env, media_type)
           return json_error(400, parsed[:error], request_id) if parsed[:error]
 
           min_lsn = non_empty_string(env["HTTP_X_SQLQL_MIN_LSN"])
@@ -210,16 +217,17 @@ module SQLQL
           match ? match[1] : nil
         end
 
-        def parse_query_body(env)
+        def parse_query_body(env, media_type)
           raw_body = read_body(env)
           header_why = extract_why_header(env)
-          content_type = env["CONTENT_TYPE"].to_s.downcase
 
-          if content_type.include?("application/json")
+          if media_type == "application/json"
             payload = parse_json_object(raw_body)
             return { error: "invalid JSON body" } if payload.nil?
 
             sql = payload["sql"]
+            return { error: "sql must be a string" } unless sql.is_a?(String)
+
             why = header_why || non_empty_string(payload["why"])
             { sql: sql, why: why }
           else
@@ -299,8 +307,8 @@ module SQLQL
           [status, headers, [body]]
         end
 
-        def method_not_allowed(request_id)
-          json_error(405, "method not allowed", request_id, extra_headers: { "allow" => "POST" })
+        def method_not_allowed(request_id, allow = "POST")
+          json_error(405, "method not allowed", request_id, extra_headers: { "allow" => allow })
         end
 
         def base_headers(request_id)
