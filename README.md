@@ -28,6 +28,28 @@ SQLQL uses SQL itself as the API query language—wrapping client queries in AST
    - `CurrentUserBridge` bridges existing Rails/Warden/Devise authentication to `Core::Principal`.
    - Exposes HTTP (`/`, `/commands/:name`) + auto-generated MCP server (`/mcp` HTTP & `StdioTransport`) with `describe_schema`, `query`, and `run_command` (supporting two-step confirmation & separate-approver Human-in-the-loop).
 
+## HTTP queries
+
+The Rack adapter accepts [HTTP QUERY (RFC 10008)](https://www.rfc-editor.org/rfc/rfc10008.html)
+at `/sqlql` by default. The Rails mount delegates queries at its root to the same adapter.
+
+```sh
+curl -X QUERY "$BASE_URL/sqlql" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/sql' \
+  -H 'X-SQLQL-Why: List recent posts' \
+  --data 'SELECT id, title FROM posts ORDER BY id DESC LIMIT 10'
+```
+
+Send raw SQL as `application/sql` or `text/plain`, or use `application/json`
+with a body such as `{"sql":"SELECT id FROM posts","why":"List posts"}`.
+A missing or unsupported `Content-Type` on `QUERY` returns 415.
+With Live Query enabled, append `EMIT CHANGES` to the SQL and use `curl -N`
+to stream the snapshot and updates.
+
+Use `POST` with the same body if your client, proxy, or router does not support
+`QUERY`. Commands and the HTTP MCP endpoint still require `POST`.
+
 ## Quick CLI Commands
 
 ```bash

@@ -90,7 +90,8 @@ class RackAppTest < Test::Unit::TestCase
     Rack::MockRequest.new(app)
   end
 
-  def test_post_sqlql_with_bearer_auth_and_why_header_returns_200
+  data("POST" => "POST", "QUERY" => "QUERY")
+  def test_sqlql_with_bearer_auth_and_why_header_returns_200(method)
     auth = lambda do |token|
       return nil unless token == "valid-token"
 
@@ -98,7 +99,8 @@ class RackAppTest < Test::Unit::TestCase
     end
     req = build_app(authenticator: auth)
 
-    res = req.post(
+    res = req.request(
+      method,
       "/sqlql",
       "CONTENT_TYPE" => "application/json",
       "HTTP_AUTHORIZATION" => "Bearer valid-token",
@@ -131,6 +133,23 @@ class RackAppTest < Test::Unit::TestCase
     assert_equal([{ "id" => 1, "name" => "Alice" }], JSON.parse(res.body))
   end
 
+  def test_query_content_type_and_authentication
+    req = build_app(require_why: false, authenticator: ->(_) { { context: {}, role: "support", actor: "user:1" } })
+    sql = "SELECT id, name FROM users"
+    options = { "HTTP_AUTHORIZATION" => "Bearer tok", input: sql }
+
+    assert_equal(401, req.request("QUERY", "/sqlql", "CONTENT_TYPE" => "application/sql", input: sql).status)
+    assert_equal(415, req.request("QUERY", "/sqlql", options.dup).status)
+    assert_equal(415, req.request("QUERY", "/sqlql", options.merge("CONTENT_TYPE" => "application/xml")).status)
+    assert_equal(400, req.request("QUERY", "/sqlql", options.merge("CONTENT_TYPE" => "application/json")).status)
+    invalid = options.merge("CONTENT_TYPE" => "application/json", input: JSON.generate(sql: 123))
+    assert_equal(400, req.request("QUERY", "/sqlql", invalid).status)
+    ["Application/SQL; charset=utf-8", "text/plain"].each do |type|
+      res = req.request("QUERY", "/sqlql", options.merge("CONTENT_TYPE" => type))
+      assert_equal(200, res.status, res.body)
+    end
+  end
+
   def test_auth_method_route_and_status_code_contracts
     auth = ->(token) { token == "ok" ? { context: { user_id: 1 }, role: "support", actor: "user:1" } : nil }
     req = build_app(authenticator: auth)
@@ -139,10 +158,13 @@ class RackAppTest < Test::Unit::TestCase
     not_found = req.post("/other", input: "SELECT 1")
     assert_equal(404, not_found.status)
 
-    # 405 non-POST method
+    # 405 advertises only the methods allowed on each endpoint
     method_not_allowed = req.get("/sqlql")
     assert_equal(405, method_not_allowed.status)
-    assert_equal("POST", method_not_allowed.headers["allow"])
+    assert_equal("QUERY, POST", method_not_allowed.headers["allow"])
+    command = req.request("QUERY", "/sqlql/commands/cancel_order")
+    assert_equal(405, command.status)
+    assert_equal("POST", command.headers["allow"])
 
     # 401 missing or invalid Bearer token
     unauth_missing = req.post("/sqlql", input: "SELECT id FROM users")

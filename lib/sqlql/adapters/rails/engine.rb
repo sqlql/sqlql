@@ -126,7 +126,7 @@ module SQLQL
 
       # Rack-compatible mountable Rails Addon endpoint (`mount mount_app => "/admin/sqlql"`).
       # Exposes:
-      #   POST /               - SQLQL Query (using Rails current_user or Bearer)
+      #   QUERY or POST /      - SQLQL Query (using Rails current_user or Bearer)
       #   POST /commands/:name - SQLQL Command (RubyCommand / StoredProc)
       #   POST /mcp            - Auto-generated MCP JSON-RPC 2.0 server
       class Mount
