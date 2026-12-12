@@ -32,6 +32,7 @@ SQLQL uses SQL itself as the API query language—wrapping client queries in AST
 
 ```bash
 bundle exec sqlql new my_blog
+cd my_blog
 bundle exec sqlql g deploy --cloud=aws --cdc=pg_logical
 bundle exec sqlql db migrate --dir=db/migrations --url="$DATABASE_URL"
 bundle exec sqlql db sync --commands=db/commands --prune --url="$DATABASE_URL"

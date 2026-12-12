@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require "fileutils"
+require_relative "file_writer"
 
 module SQLQL
   module Generators
@@ -16,14 +16,7 @@ module SQLQL
       end
 
       def generate
-        created = []
-        files.each do |rel_path, content|
-          full_path = File.join(@root, rel_path)
-          FileUtils.mkdir_p(File.dirname(full_path))
-          File.write(full_path, content)
-          created << full_path
-        end
-        created
+        FileWriter.create(@root, files)
       end
 
       attr_reader :app_name

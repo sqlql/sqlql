@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require "fileutils"
+require_relative "file_writer"
 
 module SQLQL
   module Generators
@@ -38,7 +38,6 @@ module SQLQL
 
       def generate
         infra_dir = File.expand_path("infra/#{@cloud}", @target_dir)
-        FileUtils.mkdir_p(infra_dir)
 
         files = {
           "main.tf" => main_tf,
@@ -46,13 +45,7 @@ module SQLQL
           "outputs.tf" => outputs_tf
         }
 
-        created = []
-        files.each do |name, content|
-          full_path = File.join(infra_dir, name)
-          File.write(full_path, content)
-          created << full_path
-        end
-        created
+        FileWriter.create(infra_dir, files)
       end
 
       private

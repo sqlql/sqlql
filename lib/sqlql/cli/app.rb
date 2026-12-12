@@ -190,6 +190,7 @@ module SQLQL
         owner = nil
         app_role = "sqlql_app"
         prune = false
+        allow_empty_prune = false
         dry_run = false
 
         parser = OptionParser.new do |opts|
@@ -198,11 +199,15 @@ module SQLQL
           opts.on("--owner=ROLE", "SECURITY DEFINER function owner role") { |v| owner = v }
           opts.on("--app-role=ROLE", "Role granted EXECUTE") { |v| app_role = v }
           opts.on("--prune", "Drop stale managed function signatures") { prune = true }
+          opts.on("--allow-empty-prune", "Allow pruning all managed functions from an empty directory") { allow_empty_prune = true }
           opts.on("--dry-run", "Print sync plan without applying") { dry_run = true }
         end
         parser.parse!(args)
 
         compiled = load_compiled_commands(commands_dir)
+        if prune && compiled.empty? && !allow_empty_prune
+          raise ArgumentError, "no commands in #{commands_dir}; use --allow-empty-prune to prune all managed functions"
+        end
         conn = connect_pg(url)
         syncer = Adapters::Pg::CommandSyncer.new(connection: conn, owner: owner, app_role: app_role)
         plan = syncer.sync(compiled, prune: prune, dry_run: dry_run)
@@ -216,9 +221,10 @@ module SQLQL
       end
 
       def load_compiled_commands(commands_dir)
-        return [] unless Dir.exist?(commands_dir)
+        raise ArgumentError, "commands directory not found: #{commands_dir}" unless Dir.exist?(commands_dir)
 
-        Dir.glob(File.join(commands_dir, "*.rb")).sort.filter_map do |path|
+        Dir.glob("*.rb", base: commands_dir).sort.filter_map do |name|
+          path = File.join(commands_dir, name)
           res = eval(File.read(path), TOPLEVEL_BINDING, path) # rubocop:disable Security/Eval
           res.is_a?(Core::CommandDSL::CompiledCommand) ? res : nil
         end

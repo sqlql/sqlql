@@ -132,4 +132,43 @@ class GeneratorsAndCliTest < Test::Unit::TestCase
       assert_includes(out2.string, '[dry-run] synced  "app"."cmd_ping"()')
     end
   end
+
+  def test_prune_rejects_missing_and_empty_directories_before_connecting
+    Dir.mktmpdir do |dir|
+      cli = SQLQL::CLI::App.new(stderr: StringIO.new, pg_connection_factory: ->(_) { flunk("unexpected connection") })
+      [File.join(dir, "missing"), dir].each do |path|
+        assert_equal(1, cli.run(["db", "sync", "--commands=#{path}", "--prune"]))
+      end
+    end
+  end
+
+  def test_explicit_empty_prune_still_requires_an_existing_directory
+    Dir.mktmpdir do |dir|
+      conn = Object.new
+      conn.define_singleton_method(:exec) { |_| [{ "signature" => "old()", "drop_sql" => "DROP FUNCTION old()" }] }
+      out = StringIO.new
+      cli = SQLQL::CLI::App.new(stdout: out, stderr: StringIO.new, pg_connection_factory: ->(_) { conn })
+      args = %w[db sync --prune --allow-empty-prune --dry-run]
+      assert_equal(1, cli.run(args + ["--commands=#{dir}/missing"]))
+      assert_equal(0, cli.run(args + ["--commands=#{dir}"]))
+      assert_includes(out.string, "pruned  old()")
+    end
+  end
+
+  def test_generators_check_all_targets_before_writing
+    Dir.mktmpdir do |dir|
+      cli = SQLQL::CLI::App.new(stdout: StringIO.new, stderr: StringIO.new)
+      [
+        [%w[new blog], "blog/config.ru", "blog/Gemfile"],
+        [%w[g deploy --cloud=aws], "infra/aws/outputs.tf", "infra/aws/main.tf"]
+      ].each do |args, last, first|
+        existing = File.join(dir, last)
+        FileUtils.mkdir_p(File.dirname(existing))
+        File.write(existing, "custom")
+        assert_equal(1, cli.run(args + ["--dir=#{dir}"]))
+        assert_equal("custom", File.read(existing))
+        assert_false(File.exist?(File.join(dir, first)))
+      end
+    end
+  end
 end
