@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
 ### Added
 - Rack and Rails mount support for HTTP `QUERY` on read and Live Query endpoints, alongside `POST`.
+
+### Changed
+- `sqlql db sync` now rejects a missing commands directory. If no commands compile, `--prune` requires `--allow-empty-prune` to remove all managed functions.
+- `sqlql new` and `sqlql g deploy` refuse to overwrite existing files or symlinks at target paths.
+
+### Fixed
+- The PostgreSQL executor serializes transactions on a shared connection to prevent concurrent requests from interleaving their statements.
 
 ## [0.1.1] - 2026-12-10
 
