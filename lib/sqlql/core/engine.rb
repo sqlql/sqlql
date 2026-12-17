@@ -73,7 +73,7 @@ module SQLQL
         @label_auth = LabelAuth.new(schema: schema)
       end
 
-      def execute_query(request)
+      def execute_query(request, live_results: nil)
         if @require_why && (request.why.nil? || request.why.strip.empty?)
           return QueryResponse.new(status: 400, error: "why is required")
         end
@@ -108,17 +108,22 @@ module SQLQL
         )
 
         wrapped_sql = begin
-          builder.build(
-            request.sql,
-            parsed_query: validation.parsed_query,
-            correlation_comment: audit_draft.sql_correlation_comment
-          )
+          builder.build(request.sql, parsed_query: validation.parsed_query)
         rescue CTEBuilder::NoVisibleColumnsError => e
           return QueryResponse.new(status: 403, error: e.message)
         end
 
         rows = begin
-          @executor.execute(wrapped_sql)
+          # Compare the policy-expanded SQL before adding the per-request audit tag.
+          key = nil
+          unless live_results.nil?
+            key = [request.sql, request.role, request.context, request.actor, request.acting_for, request.min_lsn, wrapped_sql]
+          end
+          if !key.nil? && live_results.key?(key)
+            live_results[key]
+          else
+            @executor.execute("#{audit_draft.sql_correlation_comment} #{wrapped_sql}")
+          end
         rescue ExecutionError
           return QueryResponse.new(status: 500, error: "query execution failed")
         end
@@ -129,6 +134,8 @@ module SQLQL
             error: "result set too large (max_rows=#{@max_rows} exceeded)"
           )
         end
+
+        live_results[key] = rows unless key.nil?
 
         final_event = AuditEvent.new(
           request_id: request.request_id,
