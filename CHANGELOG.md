@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
 ### Added
 - Opt-in `shared_queries` on `LiveQueryManager` for sharing matching database reads within a CDC event.
 
