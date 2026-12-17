@@ -78,6 +78,30 @@ CDC separates **Ingest** (capturing DB changes) from **Fanout** (pushing SSE/Web
 
 ---
 
+## Sharing Live Query reads
+
+A manager can share a database read across subscriptions within one call to
+`handle_change`, including a resync. Register exact, trusted queries whose
+results can safely be reused for the duration of that event.
+
+```ruby
+sql = "SELECT id, status FROM orders ORDER BY id EMIT CHANGES"
+manager = SQLQL::Core::LiveQueryManager.new(engine: engine, shared_queries: [sql])
+```
+
+The default list is empty. SQLQL strips the trailing `EMIT CHANGES` clause
+when matching. Keep volatile queries such as `random()`, session-dependent
+views and policies, and queries that need a fresh database snapshot per
+subscriber off this list. SQLQL cannot infer volatility from SQL text alone.
+
+Each subscription still gets its own initial read. For an update, the engine
+validates and authorizes every request. It shares successful reads only when
+SQL, role, context, actor, acting_for, min_lsn and policy-expanded SQL match.
+The database comment identifies the first request. Application audit events
+retain each subscriber's request ID and reason, including for unchanged rows.
+Each subscriber compares the result with its own previous rows and receives
+an independent copy on change. Other processes and later events read again.
+
 ## Multi-Cloud Terraform Generator Design
 
 `sqlql new` and `sqlql g deploy` follow a **two-layer Terraform pattern** to avoid template rot:

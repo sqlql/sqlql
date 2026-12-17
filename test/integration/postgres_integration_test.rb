@@ -16,6 +16,15 @@ require "sqlql/adapters/cdc/broker"
 require "sqlql/adapters/cdc/pg_notify"
 
 class PostgresIntegrationTest < Test::Unit::TestCase
+  class CountingExecutor < SQLQL::Adapters::Pg::Executor
+    attr_reader :reads
+
+    def execute(sql, min_lsn: nil)
+      @reads = (@reads || 0) + 1
+      super
+    end
+  end
+
   class << self
     def find_pg_bin(name)
       candidates = [
@@ -185,7 +194,7 @@ class PostgresIntegrationTest < Test::Unit::TestCase
         app_conn.exec("UPDATE public.orders SET status = 'hacked' WHERE id = 10")
       end
 
-      pg_executor = SQLQL::Adapters::Pg::Executor.new(
+      pg_executor = CountingExecutor.new(
         read_connection: reader_conn,
         write_connection: app_conn,
         statement_timeout_ms: 2000
@@ -289,7 +298,8 @@ class PostgresIntegrationTest < Test::Unit::TestCase
 
       listen_conn = PG.connect(host: @sock_dir, user: "sqlql_super", dbname: "sqlql_test")
       broker = SQLQL::Adapters::CDC::InMemoryBroker.new
-      live_manager = SQLQL::Core::LiveQueryManager.new(engine: engine)
+      live_sql = "SELECT id, status FROM orders ORDER BY id EMIT CHANGES"
+      live_manager = SQLQL::Core::LiveQueryManager.new(engine: engine, shared_queries: [live_sql])
       broker.subscribe { |ev| live_manager.handle_change(ev) }
       notifier = SQLQL::Adapters::CDC::PgNotify.new(connection: listen_conn, channel: "sqlql_changes", broker: broker)
       notifier.ensure_listening!
@@ -297,14 +307,22 @@ class PostgresIntegrationTest < Test::Unit::TestCase
       t1_updates = []
       t2_updates = []
       live_manager.subscribe(
-        SQLQL::Core::QueryRequest.new(sql: "SELECT id, status FROM orders ORDER BY id EMIT CHANGES", context: { tenant_id: 1 }, role: "support")
+        SQLQL::Core::QueryRequest.new(sql: live_sql, context: { tenant_id: 1 }, role: "support")
       ) { |u| t1_updates << u }
       live_manager.subscribe(
-        SQLQL::Core::QueryRequest.new(sql: "SELECT id, status FROM orders ORDER BY id EMIT CHANGES", context: { tenant_id: 2 }, role: "support")
+        SQLQL::Core::QueryRequest.new(sql: live_sql, context: { tenant_id: 2 }, role: "support")
       ) { |u| t2_updates << u }
 
       assert_equal(1, t1_updates.length)
       assert_equal(1, t2_updates.length)
+
+      peers = []
+      199.times do |i|
+        live_manager.subscribe(
+          SQLQL::Core::QueryRequest.new(sql: live_sql, context: { tenant_id: 1 }, role: "support", request_id: "peer-#{i}")
+        ) { |u| peers << u if u.event_type == :update }
+      end
+      before = pg_executor.reads
 
       # Real INSERT into tenant 1 fires real PostgreSQL trigger -> NOTIFY -> LiveQueryManager
       @super_conn.exec("INSERT INTO public.orders (id, tenant_id, status) VALUES (11, 1, 'pending')")
@@ -314,6 +332,10 @@ class PostgresIntegrationTest < Test::Unit::TestCase
       assert_equal("orders", event.table)
       assert_equal(:insert, event.operation)
       assert_equal("11", event.record_id)
+
+      assert_equal(2, pg_executor.reads - before, "one read per tenant for 201 subscriptions")
+      assert_equal(199, peers.size)
+      assert_true(peers.all? { |u| u.rows == t1_updates.last.rows })
 
       # ONLY tenant 1 received the real-time update; tenant 2 stayed isolated!
       assert_equal(2, t1_updates.length)

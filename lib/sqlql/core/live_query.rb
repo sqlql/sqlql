@@ -145,7 +145,8 @@ module SQLQL
     # subscriptions through Core::Engine so every pushed update preserves row
     # policies, column label auth, and tenant isolation.
     class LiveQueryManager
-      def initialize(engine:, id_generator: nil)
+      def initialize(engine:, id_generator: nil, shared_queries: [])
+        @shared_queries = shared_queries.map { |sql| LiveQueryParser.parse(sql).sql }
         @engine = engine
         @id_generator = id_generator
         @counter = 0
@@ -166,7 +167,8 @@ module SQLQL
           actor: request.actor,
           acting_for: request.acting_for,
           why: request.why,
-          request_id: request.request_id
+          request_id: request.request_id,
+          min_lsn: request.min_lsn
         )
 
         initial_response = @engine.execute_query(base_request)
@@ -210,18 +212,25 @@ module SQLQL
 
       def handle_change(change_event)
         emitted = []
+        live_results = {}
         is_resync = change_event.resync?
         @subscriptions.each_value do |sub|
           next unless is_resync || sub.matches_table?(change_event.table)
 
-          response = @engine.execute_query(sub.request)
+          shared = @shared_queries.include?(sub.request.sql)
+          response = if shared
+            @engine.execute_query(sub.request, live_results: live_results)
+          else
+            @engine.execute_query(sub.request)
+          end
           next unless response.ok?
-          next unless sub.update_rows(response.rows)
+          rows = shared ? copy_result(response.rows) : response.rows
+          next unless sub.update_rows(rows)
 
           update = LiveUpdate.new(
             subscription_id: sub.id,
             event_type: :update,
-            rows: response.rows,
+            rows: shared ? copy_result(rows) : rows,
             change_event: change_event
           )
           sub.callback.call(update) unless sub.callback.nil?
@@ -231,6 +240,21 @@ module SQLQL
       end
 
       private
+
+      # Neither callback mutations nor a subscriber's history may affect its peers.
+      def copy_result(value)
+        if value.is_a?(Array)
+          value.map { |item| copy_result(item) }
+        elsif value.is_a?(Hash)
+          copy = {}
+          value.each { |k, v| copy[k] = copy_result(v) }
+          copy
+        elsif value.is_a?(String)
+          value.dup
+        else
+          value
+        end
+      end
 
       def next_subscription_id
         if @id_generator
