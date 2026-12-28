@@ -27,6 +27,8 @@ sqlql/
 │       │   ├── pg_query/        # CRuby `pg_query` gem adapter
 │       │   ├── pg/              # CRuby `pg` gem executor & connection pool
 │       │   ├── cdc/             # pg_notify / pg_logical (pgoutput) / fanout brokers
+│       │   ├── invocation.rb    # Protocol-agnostic Query/Command dispatch shared by transports
+│       │   ├── json_rpc/        # Opt-in JSON-RPC 2.0 binding (see docs/json-rpc.md)
 │       │   ├── rack/            # Rack HTTP + SSE endpoint
 │       │   ├── rails/           # Rails Engine mount + schema import + Ruby commands
 │       │   ├── mcp/             # Auto-generated MCP server (describe_schema/query/run_command)

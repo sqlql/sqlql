@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Opt-in JSON-RPC 2.0 endpoint on the Rack adapter (`json_rpc: true`, `POST <path>/rpc`) with `sqlql.query` and `sqlql.command`, built on a shared `Adapters::Invocation::Dispatcher`. See `docs/json-rpc.md`.
+
 ## [0.2.1] - 2026-12-18
 
 ### Added
