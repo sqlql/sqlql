@@ -18,12 +18,14 @@ sqlql/
 │       │   ├── schema.rb        # Typed TableConfig / ColumnLabel / Policy structures
 │       │   ├── validator.rb     # Scope-aware AST validation
 │       │   ├── label_auth.rb    # Column label authorization
-│       │   ├── cte_builder.rb   # CTE sandbox & JSON_AGG wrapper
+│       │   ├── cte_builder.rb   # CTE sandbox, JSON_AGG & tabular query wrapper
+│       │   ├── tabular.rb       # Column-oriented TabularColumn / TabularResult value objects
 │       │   ├── command_dsl.rb   # Block-arg Command DSL & StoredProc SQL compiler
 │       │   ├── audit.rb         # AuditEvent value object & Why validation
 │       │   ├── engine.rb        # Transport-agnostic Query/Command execution pipeline
 │       │   └── type_inferrer.rb # SQL + Schema -> Ruby / TypeScript type generation
 │       ├── adapters/            # Runtime-specific bindings (exempt from Spinelable core gate)
+│       │   ├── arrow/           # Pure-Ruby Apache Arrow IPC (V5) Stream & File encoder/decoder
 │       │   ├── pg_query/        # CRuby `pg_query` gem adapter
 │       │   ├── pg/              # CRuby `pg` gem executor & connection pool
 │       │   ├── cdc/             # pg_notify / pg_logical (pgoutput) / fanout brokers

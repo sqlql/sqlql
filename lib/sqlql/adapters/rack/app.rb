@@ -4,6 +4,8 @@ require "json"
 require "securerandom"
 require_relative "../../core/engine"
 require_relative "../../core/live_query"
+require_relative "../arrow"
+require_relative "format_negotiator"
 require_relative "sse"
 
 module SQLQL
@@ -29,7 +31,9 @@ module SQLQL
           request_id_generator: nil,
           live_query_manager: nil,
           sse_max_events: nil,
-          executor: nil
+          executor: nil,
+          arrow: false,
+          arrow_batch_size: Arrow::IPCEncoder::DEFAULT_BATCH_SIZE
         )
           @engine = engine
           @path = normalize_path(path)
@@ -43,6 +47,8 @@ module SQLQL
           @live_query_manager = live_query_manager
           @sse_max_events = sse_max_events
           @executor = executor
+          @arrow = arrow
+          @arrow_batch_size = arrow_batch_size
         end
 
         def call(env)
@@ -97,6 +103,11 @@ module SQLQL
           )
 
           if !@live_query_manager.nil? && Core::LiveQueryParser.parse(request.sql).live?
+            if @arrow
+              live_resolution = FormatNegotiator.resolve_live_query(env, body_format: parsed[:format])
+              return json_error(live_resolution[:status], live_resolution[:error], request_id) if live_resolution[:error]
+            end
+
             return SSE.stream_response(
               live_query_manager: @live_query_manager,
               request: request,
@@ -105,15 +116,67 @@ module SQLQL
             )
           end
 
-          response = if !min_lsn.nil? && !@executor.nil? && @executor.respond_to?(:with_min_lsn)
-            @executor.with_min_lsn(min_lsn) { @engine.execute_query(request) }
+          format_resolution = if @arrow
+            FormatNegotiator.resolve(env, body_format: parsed[:format])
           else
-            @engine.execute_query(request)
+            { format: :json, explicit: false }
           end
+          return json_error(format_resolution[:status], format_resolution[:error], request_id) if format_resolution[:error]
+
+          if @arrow && FormatNegotiator.arrow_format?(format_resolution[:format])
+            return execute_arrow_query(request, format_resolution[:format], request_id, min_lsn)
+          end
+
+          response = with_optional_min_lsn(min_lsn) { @engine.execute_query(request) }
           if response.ok?
-            json_ok(200, response.rows, request_id)
+            extra = @arrow ? { "vary" => "Accept" } : {}
+            json_ok(200, response.rows, request_id, extra_headers: extra)
           else
             json_error(response.status, response.error, request_id)
+          end
+        end
+
+        def execute_arrow_query(request, format, request_id, min_lsn)
+          candidate_exec = @executor || @engine.executor
+          tabular_exec = candidate_exec.respond_to?(:execute_tabular) ? candidate_exec : nil
+
+          response = with_optional_min_lsn(min_lsn) do
+            @engine.execute_tabular_query(request, tabular_executor: tabular_exec)
+          end
+          return json_error(response.status, response.error, request_id) unless response.ok?
+
+          body = begin
+            if format == :arrow_file
+              Arrow.encode_file(response.tabular, batch_size: @arrow_batch_size)
+            else
+              Arrow.encode_stream(response.tabular, batch_size: @arrow_batch_size)
+            end
+          rescue Arrow::EncodeError
+            return json_error(500, "failed to encode Arrow response", request_id)
+          end
+
+          if @max_response_bytes && body.bytesize > @max_response_bytes
+            return json_error(
+              413,
+              "response size limit exceeded (max_response_bytes=#{@max_response_bytes})",
+              request_id
+            )
+          end
+
+          media_type = format == :arrow_file ? Arrow::FILE_MEDIA_TYPE : Arrow::STREAM_MEDIA_TYPE
+          headers = {
+            "content-type" => media_type,
+            "x-request-id" => request_id,
+            "vary" => "Accept"
+          }
+          [200, headers, [body]]
+        end
+
+        def with_optional_min_lsn(min_lsn, &block)
+          if !min_lsn.nil? && !@executor.nil? && @executor.respond_to?(:with_min_lsn)
+            @executor.with_min_lsn(min_lsn, &block)
+          else
+            block.call
           end
         end
 
@@ -229,9 +292,9 @@ module SQLQL
             return { error: "sql must be a string" } unless sql.is_a?(String)
 
             why = header_why || non_empty_string(payload["why"])
-            { sql: sql, why: why }
+            { sql: sql, why: why, format: payload["format"] }
           else
-            { sql: raw_body, why: header_why }
+            { sql: raw_body, why: header_why, format: nil }
           end
         end
 

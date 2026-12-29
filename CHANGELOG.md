@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Opt-in Apache Arrow IPC (Stream & File) query results on `Adapters::Rack::App` (`arrow: true`), backed by a zero-dependency pure-Ruby Arrow IPC encoder/decoder (`Adapters::Arrow`) and non-`JSON_AGG` tabular execution (`Core::TabularResult`, `Core::CTEBuilder#build_tabular`, `Core::Engine#execute_tabular_query`, `Adapters::Pg::Executor#execute_tabular`). See `docs/arrow-results.md` ([#9](https://github.com/sqlql/sqlql/issues/9)).
+
 ## [0.2.1] - 2026-12-18
 
 ### Added

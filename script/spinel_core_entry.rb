@@ -130,6 +130,27 @@ class StubExecutor
     end
   end
 
+  def execute_tabular(_sql)
+    if @mode == :error
+      raise SQLQL::Core::ExecutionError, "db failure"
+    elsif @mode == :too_many
+      SQLQL::Core::TabularResult.new(
+        columns: [SQLQL::Core::TabularColumn.new(name: "id", pg_type: "int8", pg_oid: 20, pg_mod: -1)],
+        column_values: [[1, 2, 3]],
+        row_count: 3
+      )
+    else
+      SQLQL::Core::TabularResult.new(
+        columns: [
+          SQLQL::Core::TabularColumn.new(name: "id", pg_type: "int8", pg_oid: 20, pg_mod: -1),
+          SQLQL::Core::TabularColumn.new(name: "name", pg_type: "text", pg_oid: 25, pg_mod: -1)
+        ],
+        column_values: [[1], ["Alice"]],
+        row_count: 1
+      )
+    end
+  end
+
   def execute_procedure(schema:, function_name:, params:, correlation_comment: nil)
     [{ "schema" => schema, "function" => function_name, "count" => params.length, "tag" => correlation_comment }]
   end
@@ -476,4 +497,12 @@ inferred = inferrer.infer("SELECT * FROM users", role: "support")
 ts_out = inferred.to_typescript(interface_name: "UserRow")
 rbs_out = inferred.to_rbs(type_name: "user_row")
 
-puts "query=#{q_ok.status} denied=#{q_denied.status} err=#{q_err.status} limit=#{q_limit.status} proc=#{c_proc.status} step1=#{c_step1.status} step2=#{c_step2.status} sep=#{sep2.status} dsl=#{dsl_sql.include?('SECURITY DEFINER') && dsl_drop.include?('DROP FUNCTION')} wif=#{!wif_principal.nil? && anon_principal.anonymous?} live=#{live_parsed.live? && live_events.length == 1} ts=#{ts_out.include?('export interface UserRow')} rbs=#{rbs_out.include?('type user_row')} events=#{audit_logger.events.length}"
+# 11. Tabular query execution (CTEBuilder#build_tabular + Engine#execute_tabular_query)
+tab_cte = SQLQL::Core::CTEBuilder.new(schema: schema, context: { user_id: 1 }, role: "support", max_rows: 10, parser: parser)
+tab_sql = tab_cte.build_tabular("SELECT id, name FROM users")
+tab_req = SQLQL::Core::QueryRequest.new(sql: "SELECT id, name FROM users", principal: wif_principal, why: "arrow export")
+q_tab_direct = engine.execute_tabular_query(tab_req, tabular_executor: engine.executor)
+q_tab_fallback = engine.execute_tabular_query(tab_req)
+tab_rows = q_tab_direct.tabular.to_rows
+
+puts "query=#{q_ok.status} denied=#{q_denied.status} err=#{q_err.status} limit=#{q_limit.status} proc=#{c_proc.status} step1=#{c_step1.status} step2=#{c_step2.status} sep=#{sep2.status} dsl=#{dsl_sql.include?('SECURITY DEFINER') && dsl_drop.include?('DROP FUNCTION')} wif=#{!wif_principal.nil? && anon_principal.anonymous?} live=#{live_parsed.live? && live_events.length == 1} ts=#{ts_out.include?('export interface UserRow')} rbs=#{rbs_out.include?('type user_row')} tab=#{q_tab_direct.status == 200 && q_tab_fallback.status == 200 && tab_sql.include?('__sqlql_user_query') && tab_rows.length == 1} events=#{audit_logger.events.length}"

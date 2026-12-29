@@ -3,6 +3,8 @@
 require_relative "validator"
 require_relative "label_auth"
 require_relative "cte_builder"
+require_relative "tabular"
+require_relative "type_inferrer"
 require_relative "audit"
 require_relative "command"
 
@@ -30,11 +32,12 @@ module SQLQL
     end
 
     class QueryResponse
-      attr_reader :status, :rows, :error, :audit_event
+      attr_reader :status, :rows, :tabular, :error, :audit_event
 
-      def initialize(status:, rows: nil, error: nil, audit_event: nil)
+      def initialize(status:, rows: nil, tabular: nil, error: nil, audit_event: nil)
         @status = status
         @rows = rows
+        @tabular = tabular
         @error = error
         @audit_event = audit_event
       end
@@ -47,7 +50,7 @@ module SQLQL
     # Transport-agnostic Query & Command execution pipeline.
     # Rack, Rails, MCP, and future Spinel HTTP servers all delegate here.
     class Engine
-      attr_reader :schema, :command_registry
+      attr_reader :schema, :command_registry, :executor
 
       def initialize(
         schema:,
@@ -150,6 +153,100 @@ module SQLQL
         @audit_logger.record(final_event) unless @audit_logger.nil?
 
         QueryResponse.new(status: 200, rows: rows, audit_event: final_event)
+      end
+
+      # Execute a validated, CTE-sandboxed query and return column-oriented
+      # TabularResult metadata + values. When `tabular_executor` is provided
+      # (e.g. Pg::Executor), bypasses `JSON_AGG` to preserve exact PostgreSQL
+      # column types and avoid JSON round-tripping; otherwise falls back to the
+      # JSON executor plus static TypeInferrer metadata.
+      def execute_tabular_query(request, tabular_executor: nil)
+        if @require_why && (request.why.nil? || request.why.strip.empty?)
+          return QueryResponse.new(status: 400, error: "why is required")
+        end
+
+        validation = @validator.validate(request.sql)
+        unless validation.valid?
+          return QueryResponse.new(status: 400, error: validation.error)
+        end
+
+        if !request.role.nil?
+          auth_result = @label_auth.authorize(validation.parsed_query, role: request.role)
+          unless auth_result.authorized?
+            return QueryResponse.new(status: 403, error: auth_result.error)
+          end
+        end
+
+        audit_draft = AuditEvent.new(
+          request_id: request.request_id,
+          kind: :query,
+          actor: request.actor,
+          why: request.why,
+          statement: request.sql,
+          tables: validation.referenced_tables
+        )
+
+        builder = CTEBuilder.new(
+          schema: @schema,
+          context: request.context,
+          role: request.role,
+          max_rows: @max_rows,
+          parser: @parser
+        )
+
+        tabular = if !tabular_executor.nil?
+          wrapped_sql = begin
+            builder.build_tabular(request.sql, parsed_query: validation.parsed_query)
+          rescue CTEBuilder::NoVisibleColumnsError => e
+            return QueryResponse.new(status: 403, error: e.message)
+          end
+
+          begin
+            tabular_executor.execute_tabular("#{audit_draft.sql_correlation_comment} #{wrapped_sql}")
+          rescue ExecutionError
+            return QueryResponse.new(status: 500, error: "query execution failed")
+          end
+        else
+          wrapped_sql = begin
+            builder.build(request.sql, parsed_query: validation.parsed_query)
+          rescue CTEBuilder::NoVisibleColumnsError => e
+            return QueryResponse.new(status: 403, error: e.message)
+          end
+
+          rows = begin
+            @executor.execute("#{audit_draft.sql_correlation_comment} #{wrapped_sql}")
+          rescue ExecutionError
+            return QueryResponse.new(status: 500, error: "query execution failed")
+          end
+
+          inferred = TypeInferrer.new(schema: @schema, parser: @parser).infer(
+            request.sql,
+            role: request.role,
+            parsed_query: validation.parsed_query
+          )
+          TabularResult.from_rows(rows, inferred_fields: inferred.fields)
+        end
+
+        if @max_rows && tabular.row_count > @max_rows
+          return QueryResponse.new(
+            status: 413,
+            error: "result set too large (max_rows=#{@max_rows} exceeded)"
+          )
+        end
+
+        final_event = AuditEvent.new(
+          request_id: request.request_id,
+          kind: :query,
+          actor: request.actor,
+          acting_for: request.acting_for,
+          why: request.why,
+          statement: request.sql,
+          tables: validation.referenced_tables,
+          row_count: tabular.row_count
+        )
+        @audit_logger.record(final_event) unless @audit_logger.nil?
+
+        QueryResponse.new(status: 200, tabular: tabular, audit_event: final_event)
       end
 
       def approve_command(token:, approver:, approver_role: nil)

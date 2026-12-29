@@ -4,6 +4,7 @@ require "json"
 require "pg"
 require "uri"
 require_relative "../../core/command"
+require_relative "../../core/tabular"
 
 module SQLQL
   module Adapters
@@ -14,6 +15,31 @@ module SQLQL
       class Executor
         IDENTIFIER_PATTERN = /\A[a-zA-Z_][a-zA-Z0-9_]*\z/
         LSN_PATTERN = /\A[0-9A-Fa-f]+\/[0-9A-Fa-f]+\z/
+
+        # Standard PostgreSQL built-in type OIDs (pg_type.dat).
+        PG_OID_TYPES = {
+          16 => "bool",
+          17 => "bytea",
+          18 => "char",
+          19 => "name",
+          20 => "int8",
+          21 => "int2",
+          23 => "int4",
+          25 => "text",
+          26 => "oid",
+          114 => "json",
+          700 => "float4",
+          701 => "float8",
+          1042 => "bpchar",
+          1043 => "varchar",
+          1082 => "date",
+          1083 => "time",
+          1114 => "timestamp",
+          1184 => "timestamptz",
+          1700 => "numeric",
+          2950 => "uuid",
+          3802 => "jsonb"
+        }.freeze
 
         attr_reader :read_url, :write_url, :statement_timeout_ms
 
@@ -71,16 +97,7 @@ module SQLQL
         end
 
         def execute(sql, min_lsn: nil)
-          effective_min_lsn = min_lsn || Thread.current[:sqlql_min_lsn]
-          result = @mutex.synchronize do
-            conn = obtain_read_connection_for_lsn(effective_min_lsn)
-            conn.transaction do |tx|
-              tx.exec("SET TRANSACTION READ ONLY") if @read_only
-              apply_statement_timeout(tx)
-              tx.exec(sql)
-            end
-          end
-
+          result = run_read_query(sql, min_lsn: min_lsn)
           parse_json_agg_result(result)
         rescue ::PG::QueryCanceled
           raise Core::ExecutionError, "query timed out"
@@ -88,6 +105,18 @@ module SQLQL
           raise Core::ExecutionError, "database execution error"
         rescue JSON::ParserError
           raise Core::ExecutionError, "invalid query result payload"
+        end
+
+        # Execute a tabular (non-JSON_AGG) read query and extract column-oriented
+        # values + PostgreSQL type OIDs directly from PG::Result without allocating
+        # per-row Hashes or round-tripping through JSON.
+        def execute_tabular(sql, min_lsn: nil)
+          result = run_read_query(sql, min_lsn: min_lsn)
+          build_tabular_result(result)
+        rescue ::PG::QueryCanceled
+          raise Core::ExecutionError, "query timed out"
+        rescue ::PG::Error
+          raise Core::ExecutionError, "database execution error"
         end
 
         def execute_procedure(schema:, function_name:, params: [], correlation_comment: nil)
@@ -194,6 +223,46 @@ module SQLQL
           return if @statement_timeout_ms.nil?
 
           tx.exec("SET LOCAL statement_timeout = '#{@statement_timeout_ms}ms'")
+        end
+
+        def run_read_query(sql, min_lsn: nil)
+          effective_min_lsn = min_lsn || Thread.current[:sqlql_min_lsn]
+          @mutex.synchronize do
+            conn = obtain_read_connection_for_lsn(effective_min_lsn)
+            conn.transaction do |tx|
+              tx.exec("SET TRANSACTION READ ONLY") if @read_only
+              apply_statement_timeout(tx)
+              tx.exec(sql)
+            end
+          end
+        end
+
+        def build_tabular_result(result)
+          nfields = result.nfields
+          ntuples = result.ntuples
+          columns = Array.new(nfields)
+          column_values = Array.new(nfields)
+
+          i = 0
+          while i < nfields
+            oid = result.ftype(i)
+            mod = result.fmod(i)
+            columns[i] = Core::TabularColumn.new(
+              name: result.fname(i),
+              pg_type: PG_OID_TYPES[oid] || "unknown",
+              pg_oid: oid,
+              pg_mod: mod,
+              nullable: true
+            )
+            column_values[i] = result.column_values(i)
+            i += 1
+          end
+
+          Core::TabularResult.new(
+            columns: columns,
+            column_values: column_values,
+            row_count: ntuples
+          )
         end
 
         def parse_json_agg_result(result)
