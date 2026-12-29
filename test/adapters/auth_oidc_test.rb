@@ -162,4 +162,143 @@ class AuthOidcAndBearerTest < Test::Unit::TestCase
     ok_bearer = mock.post("/sqlql", "HTTP_AUTHORIZATION" => "Bearer good-token", input: "SELECT id FROM posts")
     assert_equal(200, ok_bearer.status)
   end
+
+  def test_oidc_verifier_multi_issuer_eddsa_es256_and_ssrf_guard
+    now = 1_700_000_000
+    es_key = SQLQL::Adapters::Auth::JWK::Key.generate("ES256", kid: "google-1")
+    ed_key = SQLQL::Adapters::Auth::JWK::Key.generate("EdDSA", kid: "okta-1")
+    http_calls = []
+
+    policy = SQLQL::Core::TrustPolicy.new(
+      rules: [
+        SQLQL::Core::TrustRule.new(
+          issuer: "https://accounts.google.com",
+          audience: "https://sqlql.example.com",
+          role: "analyst",
+          actor_claim: "email"
+        ),
+        SQLQL::Core::TrustRule.new(
+          issuer: "https://idp.okta.example.com",
+          audience: "https://sqlql.example.com",
+          role: "admin",
+          actor_claim: "sub"
+        )
+      ]
+    )
+
+    verifier = SQLQL::Adapters::Auth::OIDCVerifier.new(
+      trust_policy: policy,
+      issuers: {
+        "https://accounts.google.com" => { jwks: { "keys" => [es_key.to_public_jwk] } },
+        "https://idp.okta.example.com" => { jwks: { "keys" => [ed_key.to_public_jwk] } }
+      },
+      http_getter: lambda do |url|
+        http_calls << url
+        nil
+      end,
+      clock: -> { now }
+    )
+
+    sign_with = lambda do |key, payload, typ: "JWT"|
+      hdr = { "alg" => key.effective_alg, "kid" => key.kid }
+      hdr["typ"] = typ unless typ.nil?
+      input = "#{b64url(JSON.generate(hdr))}.#{b64url(JSON.generate(payload))}"
+      "#{input}.#{b64url(key.sign(input))}"
+    end
+
+    google_tok = sign_with.call(es_key, {
+      "iss" => "https://accounts.google.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "g-1",
+      "email" => "alice@example.com",
+      "iat" => now - 5,
+      "exp" => now + 300
+    })
+    p_google = verifier.verify(google_tok)
+    assert_equal("alice@example.com", p_google.actor)
+    assert_equal("analyst", p_google.role)
+
+    okta_tok = sign_with.call(ed_key, {
+      "iss" => "https://idp.okta.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "okta:bob",
+      "iat" => now - 5,
+      "exp" => now + 300
+    }, typ: "at+jwt")
+    p_okta = verifier.verify(okta_tok)
+    assert_equal("okta:bob", p_okta.actor)
+    assert_equal("admin", p_okta.role)
+
+    # Untrusted issuer MUST be rejected without triggering any HTTP call (SSRF guard)
+    evil_tok = sign_with.call(ed_key, {
+      "iss" => "https://attacker.internal/metadata",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "root",
+      "iat" => now,
+      "exp" => now + 300
+    })
+    assert_nil(verifier.verify(evil_tok))
+    assert_equal([], http_calls)
+
+    # Disallowed JWT typ (RFC 8725 type confusion) is rejected
+    logout_tok = sign_with.call(ed_key, {
+      "iss" => "https://idp.okta.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "okta:bob",
+      "iat" => now,
+      "exp" => now + 300
+    }, typ: "logout+jwt")
+    assert_nil(verifier.verify(logout_tok))
+  end
+
+  def test_oidc_verifier_iat_max_age_revocation_and_composite_authenticator
+    now = 1_700_000_000
+    ed_key = SQLQL::Adapters::Auth::JWK::Key.generate("EdDSA", kid: "k1")
+    revoked = {}
+
+    policy = SQLQL::Core::TrustPolicy.new(
+      rules: [
+        SQLQL::Core::TrustRule.new(
+          issuer: "https://idp.example.com",
+          audience: "https://sqlql.example.com",
+          role: "analyst"
+        )
+      ]
+    )
+
+    verifier = SQLQL::Adapters::Auth::OIDCVerifier.new(
+      trust_policy: policy,
+      jwks: { "keys" => [ed_key.to_public_jwk] },
+      max_token_age_seconds: 600,
+      leeway_seconds: 30,
+      revoked_jti: ->(jti) { revoked[jti] },
+      clock: -> { now }
+    )
+
+    make_tok = lambda do |payload|
+      hdr = { "alg" => "EdDSA", "kid" => "k1", "typ" => "JWT" }
+      input = "#{b64url(JSON.generate(hdr))}.#{b64url(JSON.generate(payload))}"
+      "#{input}.#{b64url(ed_key.sign(input))}"
+    end
+
+    # Future iat beyond leeway rejected
+    future_tok = make_tok.call({ "iss" => "https://idp.example.com", "aud" => "https://sqlql.example.com", "sub" => "u1", "iat" => now + 120, "exp" => now + 600 })
+    assert_nil(verifier.verify(future_tok))
+
+    # Too old iat beyond max_token_age_seconds rejected even if exp is in future
+    stale_tok = make_tok.call({ "iss" => "https://idp.example.com", "aud" => "https://sqlql.example.com", "sub" => "u1", "iat" => now - 700, "exp" => now + 600 })
+    assert_nil(verifier.verify(stale_tok))
+
+    # Valid token passes, then fails after jti revocation
+    good_tok = make_tok.call({ "iss" => "https://idp.example.com", "aud" => "https://sqlql.example.com", "sub" => "u1", "jti" => "jti-42", "iat" => now - 10, "exp" => now + 300 })
+    assert_not_nil(verifier.verify(good_tok))
+    revoked["jti-42"] = true
+    assert_nil(verifier.verify(good_tok))
+
+    # CompositeAuthenticator falls through to BearerTokenAuthenticator
+    bearer = SQLQL::Adapters::Auth::BearerTokenAuthenticator.new(clock: -> { now })
+    bearer.register(token_id: "b1", raw_token: "fallback-secret", principal: SQLQL::Core::Principal.new(actor: "svc:fallback", role: "viewer"))
+    composite = SQLQL::Adapters::Auth::CompositeAuthenticator.new([verifier, bearer])
+    assert_equal("svc:fallback", composite.call("fallback-secret").actor)
+  end
 end

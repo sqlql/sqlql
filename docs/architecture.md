@@ -24,6 +24,7 @@ sqlql/
 │       │   ├── engine.rb        # Transport-agnostic Query/Command execution pipeline
 │       │   └── type_inferrer.rb # SQL + Schema -> Ruby / TypeScript type generation
 │       ├── adapters/            # Runtime-specific bindings (exempt from Spinelable core gate)
+│       │   ├── auth/            # OIDC / JWKS discovery, JWT issuer & RFC 8693 token exchange
 │       │   ├── pg_query/        # CRuby `pg_query` gem adapter
 │       │   ├── pg/              # CRuby `pg` gem executor & connection pool
 │       │   ├── cdc/             # pg_notify / pg_logical (pgoutput) / fanout brokers

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Opt-in OIDC discovery, shared `JWKSStore` (`RS256` / `ES256` / `EdDSA`), JWT `TokenIssuer`, RFC 8693 `TokenExchanger`, `TokenExchangeClient`, and Rack OAuth/OIDC endpoints (`<path>/oauth/token`, `/.well-known/jwks.json`, `/.well-known/openid-configuration`).
+
 ## [0.2.1] - 2026-12-18
 
 ### Added
