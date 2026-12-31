@@ -526,4 +526,621 @@ class AuthTokenExchangeTest < Test::Unit::TestCase
     assert_equal(400, err.status)
     assert_equal("invalid_grant", err.oauth_error)
   end
+
+  def test_token_issuer_max_expires_at_clamps_and_rejects_non_future
+    now = 1_700_000_000
+    key = JWK::Key.generate("EdDSA", kid: "sqlql-1")
+    issuer = Auth::TokenIssuer.new(
+      issuer: "https://sqlql.example.com",
+      audience: "https://sqlql.example.com",
+      signing_key: key,
+      default_ttl_seconds: 300,
+      max_ttl_seconds: 600,
+      clock: -> { now }
+    )
+    principal = SQLQL::Core::Principal.new(actor: "user:alice", role: "analyst")
+
+    clamped = issuer.issue(principal: principal, ttl_seconds: 300, max_expires_at: now + 60, now: now)
+    assert_equal(60, clamped.expires_in)
+    assert_equal(now + 60, clamped.expires_at)
+
+    # max_expires_at is strictly an upper bound and never extends ttl_seconds
+    unextended = issuer.issue(principal: principal, ttl_seconds: 60, max_expires_at: now + 300, now: now)
+    assert_equal(60, unextended.expires_in)
+    assert_equal(now + 60, unextended.expires_at)
+
+    assert_raise(ArgumentError) do
+      issuer.issue(principal: principal, ttl_seconds: 300, max_expires_at: now, now: now)
+    end
+    assert_raise(ArgumentError) do
+      issuer.issue(principal: principal, ttl_seconds: 300, max_expires_at: now - 10, now: now)
+    end
+  end
+
+  def test_token_exchanger_bounds_lifetime_on_reexchange_and_rejects_leeway_expired_tokens
+    now = 1_700_000_000
+    idp_key = JWK::Key.generate("ES256", kid: "idp-1")
+    sqlql_key = JWK::Key.generate("EdDSA", kid: "sqlql-1")
+
+    trust_policy = SQLQL::Core::TrustPolicy.new(
+      rules: [
+        SQLQL::Core::TrustRule.new(
+          issuer: "https://idp.example.com",
+          audience: "https://sqlql.example.com",
+          match: { "kind" => "user" },
+          role: "analyst",
+          actor_claim: "sub",
+          auth_method: :oidc
+        ),
+        SQLQL::Core::TrustRule.new(
+          issuer: "https://idp.example.com",
+          audience: "https://sqlql.example.com",
+          match: { "kind" => "service" },
+          role: "service_delegate",
+          actor_claim: "sub",
+          auth_method: :wif
+        )
+      ]
+    )
+
+    oidc_verifier = Auth::OIDCVerifier.new(
+      trust_policy: trust_policy,
+      jwks: { "keys" => [idp_key.to_public_jwk] },
+      leeway_seconds: 30,
+      clock: -> { now }
+    )
+    token_issuer = Auth::TokenIssuer.new(
+      issuer: "https://sqlql.example.com",
+      audience: "https://sqlql.example.com",
+      signing_key: sqlql_key,
+      default_ttl_seconds: 300,
+      leeway_seconds: 30,
+      clock: -> { now }
+    )
+
+    exchanger = Auth::TokenExchanger.new(
+      subject_verifier: Auth::CompositeAuthenticator.new([token_issuer, oidc_verifier]),
+      actor_verifier: oidc_verifier,
+      token_issuer: token_issuer,
+      allow_delegation: true,
+      allowed_actor_roles: ["service_delegate"],
+      max_delegation_depth: 3
+    )
+
+    # 1. Self-issued token re-exchange cannot extend exp beyond original exp
+    user_jwt = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "user:alice",
+      "kind" => "user",
+      "iat" => now,
+      "exp" => now + 600
+    })
+
+    t1 = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => user_jwt,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ID
+    })
+    assert_true(t1.ok?)
+    assert_equal(300, t1.body["expires_in"])
+    original_exp = t1.issued_token.expires_at
+    assert_equal(now + 300, original_exp)
+
+    now += 200
+    t2 = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t1.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_true(t2.ok?)
+    assert_equal(100, t2.body["expires_in"])
+    assert_equal(original_exp, t2.issued_token.expires_at)
+
+    now += 50
+    t3 = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t2.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_true(t3.ok?)
+    assert_equal(50, t3.body["expires_in"])
+    assert_equal(original_exp, t3.issued_token.expires_at)
+
+    # Wrapped lambda verifier still clamps self-issued tokens
+    wrapped_exchanger = Auth::TokenExchanger.new(
+      subject_verifier: ->(tok) { token_issuer.verify(tok) },
+      token_issuer: token_issuer
+    )
+    t_wrapped = wrapped_exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t3.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_true(t_wrapped.ok?)
+    assert_equal(50, t_wrapped.body["expires_in"])
+    assert_equal(original_exp, t_wrapped.issued_token.expires_at)
+
+    # Exact 1-second remaining boundary succeeds, then at exp (within leeway) re-exchange is rejected
+    now = original_exp - 1
+    t_last_sec = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t1.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_true(t_last_sec.ok?)
+    assert_equal(1, t_last_sec.body["expires_in"])
+    assert_equal(original_exp, t_last_sec.issued_token.expires_at)
+
+    # Single clock read prevents 500 across second boundary
+    tick_reads = 0
+    ticking_clock = lambda do
+      tick_reads += 1
+      tick_reads == 1 ? (original_exp - 1) : original_exp
+    end
+    ticking_exchanger = Auth::TokenExchanger.new(
+      subject_verifier: token_issuer,
+      token_issuer: token_issuer,
+      clock: ticking_clock
+    )
+    t_tick = ticking_exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t1.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_true(t_tick.ok?)
+    assert_equal(1, t_tick.body["expires_in"])
+
+    # At exp == now and exp < now (within 30s leeway), re-exchange fails closed (no ttl=1 resurrection)
+    now = original_exp
+    r_at_exp = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t1.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_false(r_at_exp.ok?)
+    assert_equal(400, r_at_exp.status)
+    assert_equal("invalid_grant", r_at_exp.error)
+    # Normal verify still honors leeway up to exp + 30, then rejects at exp + 31
+    assert_not_nil(token_issuer.verify(t_last_sec.body["access_token"]))
+
+    now = original_exp + 10
+    r_in_leeway = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t1.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_false(r_in_leeway.ok?)
+    assert_equal(400, r_in_leeway.status)
+    assert_equal("invalid_grant", r_in_leeway.error)
+
+    now = original_exp + 31
+    assert_nil(token_issuer.verify(t_last_sec.body["access_token"]))
+
+    # 2. Short-lived external IdP token bounds issued TTL
+    now = 1_700_001_000
+    short_ext_jwt = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "user:alice",
+      "kind" => "user",
+      "iat" => now,
+      "exp" => now + 45
+    })
+    r_short = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => short_ext_jwt,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ID
+    })
+    assert_true(r_short.ok?)
+    assert_equal(45, r_short.body["expires_in"])
+    assert_equal(now + 45, r_short.issued_token.expires_at)
+
+    # 3. Multi-hop delegation chain and actor_token expiry bounding
+    long_user_jwt = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "user:alice",
+      "kind" => "user",
+      "iat" => now,
+      "exp" => now + 600
+    })
+    svc_a_jwt = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "svc:billing",
+      "kind" => "service",
+      "iat" => now,
+      "exp" => now + 600
+    })
+    svc_b_jwt = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "svc:reporting",
+      "kind" => "service",
+      "iat" => now,
+      "exp" => now + 600
+    })
+    short_actor_jwt = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "svc:ephemeral",
+      "kind" => "service",
+      "iat" => now,
+      "exp" => now + 90
+    })
+    leeway_expired_actor_jwt = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "svc:stale",
+      "kind" => "service",
+      "iat" => now - 100,
+      "exp" => now - 10
+    })
+
+    r_short_actor = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => long_user_jwt,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ID,
+      "actor_token" => short_actor_jwt,
+      "actor_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_true(r_short_actor.ok?)
+    assert_equal(90, r_short_actor.body["expires_in"])
+    assert_equal(now + 90, r_short_actor.issued_token.expires_at)
+
+    r_expired_actor = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => long_user_jwt,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ID,
+      "actor_token" => leeway_expired_actor_jwt,
+      "actor_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_false(r_expired_actor.ok?)
+    assert_equal(400, r_expired_actor.status)
+    assert_equal("invalid_grant", r_expired_actor.error)
+
+    hop1 = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => long_user_jwt,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ID,
+      "actor_token" => svc_a_jwt,
+      "actor_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_true(hop1.ok?)
+    hop1_exp = hop1.issued_token.expires_at
+    assert_equal(now + 300, hop1_exp)
+
+    now += 120
+    hop2 = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => hop1.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "actor_token" => svc_b_jwt,
+      "actor_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_true(hop2.ok?)
+    assert_equal(180, hop2.body["expires_in"])
+    assert_equal(hop1_exp, hop2.issued_token.expires_at)
+  end
+
+  def test_token_exchanger_enforces_scope_subset_and_inherits_on_omission
+    now = 1_700_000_000
+    idp_key = JWK::Key.generate("ES256", kid: "idp-1")
+    sqlql_key = JWK::Key.generate("EdDSA", kid: "sqlql-1")
+    seen_attenuator_scopes = []
+    seen_delegation_scopes = []
+    audits = []
+
+    trust_policy = SQLQL::Core::TrustPolicy.new(
+      rules: [
+        SQLQL::Core::TrustRule.new(
+          issuer: "https://idp.example.com",
+          audience: "https://sqlql.example.com",
+          match: { "kind" => "user" },
+          role: "analyst",
+          actor_claim: "sub",
+          auth_method: :oidc
+        ),
+        SQLQL::Core::TrustRule.new(
+          issuer: "https://idp.example.com",
+          audience: "https://sqlql.example.com",
+          match: { "kind" => "service" },
+          role: "service_delegate",
+          actor_claim: "sub",
+          auth_method: :wif
+        )
+      ]
+    )
+
+    oidc_verifier = Auth::OIDCVerifier.new(
+      trust_policy: trust_policy,
+      jwks: { "keys" => [idp_key.to_public_jwk] },
+      clock: -> { now }
+    )
+    token_issuer = Auth::TokenIssuer.new(
+      issuer: "https://sqlql.example.com",
+      audience: "https://sqlql.example.com",
+      signing_key: sqlql_key,
+      default_ttl_seconds: 300,
+      clock: -> { now }
+    )
+
+    exchanger = Auth::TokenExchanger.new(
+      subject_verifier: Auth::CompositeAuthenticator.new([token_issuer, oidc_verifier]),
+      actor_verifier: oidc_verifier,
+      token_issuer: token_issuer,
+      allowed_scopes: %w[query:read commands:run role:viewer],
+      allow_delegation: true,
+      allowed_actor_roles: ["service_delegate"],
+      delegation_policy: lambda do |subject_principal:, actor_principal:, requested_scope:, requested_audience:|
+        _ = requested_audience
+        seen_delegation_scopes << requested_scope
+        SQLQL::Core::Principal.new(
+          actor: actor_principal.actor,
+          role: subject_principal.role,
+          context: subject_principal.context,
+          acting_for: subject_principal.acting_for || subject_principal.actor,
+          auth_method: :oidc_exchange
+        )
+      end,
+      role_attenuator: lambda do |principal:, requested_scope:, requested_audience:|
+        _ = requested_audience
+        seen_attenuator_scopes << requested_scope
+        principal
+      end,
+      audit_hook: ->(ev) { audits << ev }
+    )
+
+    id_token = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "user:alice",
+      "kind" => "user",
+      "iat" => now,
+      "exp" => now + 600
+    })
+    svc_jwt = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "svc:worker",
+      "kind" => "service",
+      "iat" => now,
+      "exp" => now + 600
+    })
+
+    # 1. Mint self-issued token with narrow scope `query:read`
+    t1 = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => id_token,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ID,
+      "scope" => "query:read"
+    })
+    assert_true(t1.ok?)
+    assert_equal("query:read", t1.body["scope"])
+
+    # Escalating to commands:run or union is rejected
+    r_esc1 = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t1.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "scope" => "commands:run"
+    })
+    assert_false(r_esc1.ok?)
+    assert_equal(400, r_esc1.status)
+    assert_equal("invalid_scope", r_esc1.error)
+
+    r_esc2 = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t1.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "scope" => "query:read commands:run"
+    })
+    assert_false(r_esc2.ok?)
+    assert_equal(400, r_esc2.status)
+    assert_equal("invalid_scope", r_esc2.error)
+
+    # Omitting scope inherits `query:read` (cannot strip restriction) and forwards to hooks/audit
+    seen_attenuator_scopes.clear
+    seen_delegation_scopes.clear
+    audits.clear
+    t2 = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t1.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "actor_token" => svc_jwt,
+      "actor_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_true(t2.ok?)
+    assert_equal("query:read", t2.body["scope"])
+    assert_equal("query:read", token_issuer.verify_payload(t2.body["access_token"])["scope"])
+    assert_equal(["query:read"], seen_delegation_scopes)
+    assert_equal(["query:read"], seen_attenuator_scopes)
+    assert_equal("query:read", audits.last[:scope])
+
+    # Subsequent re-exchange of t2 still cannot escalate to commands:run
+    r_esc3 = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t2.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "scope" => "commands:run"
+    })
+    assert_equal(400, r_esc3.status)
+    assert_equal("invalid_scope", r_esc3.error)
+
+    # Wrapped lambda verifier still enforces scope inheritance and subset check
+    wrapped_exchanger = Auth::TokenExchanger.new(
+      subject_verifier: ->(tok) { token_issuer.verify(tok) },
+      token_issuer: token_issuer,
+      allowed_scopes: %w[query:read commands:run]
+    )
+    r_wrapped_esc = wrapped_exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t1.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "scope" => "commands:run"
+    })
+    assert_equal(400, r_wrapped_esc.status)
+    assert_equal("invalid_scope", r_wrapped_esc.error)
+
+    r_wrapped_omit = wrapped_exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t1.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_true(r_wrapped_omit.ok?)
+    assert_equal("query:read", r_wrapped_omit.body["scope"])
+
+    # 2. Downscoping succeeds and further narrowing / equal re-exchange succeeds
+    t_wide = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => id_token,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ID,
+      "scope" => "query:read commands:run"
+    })
+    assert_true(t_wide.ok?)
+
+    t_narrow = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t_wide.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "scope" => "query:read"
+    })
+    assert_true(t_narrow.ok?)
+    assert_equal("query:read", t_narrow.body["scope"])
+
+    t_same = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t_narrow.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "scope" => "query:read"
+    })
+    assert_true(t_same.ok?)
+    assert_equal("query:read", t_same.body["scope"])
+
+    r_re_widen = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => t_narrow.body["access_token"],
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "scope" => "commands:run"
+    })
+    assert_equal(400, r_re_widen.status)
+    assert_equal("invalid_scope", r_re_widen.error)
+
+    # 3. External IdP access_token scope enforcement & intersection on omission
+    ext_scoped = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "user:alice",
+      "kind" => "user",
+      "scope" => "query:read",
+      "iat" => now,
+      "exp" => now + 600
+    })
+    r_ext_esc = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => ext_scoped,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "scope" => "commands:run"
+    })
+    assert_equal(400, r_ext_esc.status)
+    assert_equal("invalid_scope", r_ext_esc.error)
+
+    r_ext_ok = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => ext_scoped,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "scope" => "query:read"
+    })
+    assert_true(r_ext_ok.ok?)
+    assert_equal("query:read", r_ext_ok.body["scope"])
+
+    # Mixed external scopes intersect with allowed_scopes when params["scope"] is omitted
+    ext_mixed = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "user:alice",
+      "kind" => "user",
+      "scope" => "openid profile query:read",
+      "iat" => now,
+      "exp" => now + 600
+    })
+    r_ext_intersect = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => ext_mixed,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_true(r_ext_intersect.ok?)
+    assert_equal("query:read", r_ext_intersect.body["scope"])
+
+    ext_disjoint = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "user:alice",
+      "kind" => "user",
+      "scope" => "openid profile",
+      "iat" => now,
+      "exp" => now + 600
+    })
+    r_ext_disjoint = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => ext_disjoint,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_equal(400, r_ext_disjoint.status)
+    assert_equal("invalid_scope", r_ext_disjoint.error)
+
+    # 4. Empty string scope and non-string scope fail closed
+    ext_empty_scope = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "user:alice",
+      "kind" => "user",
+      "scope" => "",
+      "iat" => now,
+      "exp" => now + 600
+    })
+    r_empty_req = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => ext_empty_scope,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS,
+      "scope" => "query:read"
+    })
+    assert_equal(400, r_empty_req.status)
+    assert_equal("invalid_scope", r_empty_req.error)
+
+    r_empty_omit = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => ext_empty_scope,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_equal(400, r_empty_omit.status)
+    assert_equal("invalid_scope", r_empty_omit.error)
+
+    ext_bad_scope_type = sign_jwt(idp_key, {
+      "iss" => "https://idp.example.com",
+      "aud" => "https://sqlql.example.com",
+      "sub" => "user:alice",
+      "kind" => "user",
+      "scope" => 123,
+      "iat" => now,
+      "exp" => now + 600
+    })
+    r_bad_type = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => ext_bad_scope_type,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+    })
+    assert_equal(400, r_bad_type.status)
+    assert_equal("invalid_grant", r_bad_type.error)
+
+    r_bad_param = exchanger.exchange({
+      "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+      "subject_token" => id_token,
+      "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ID,
+      "scope" => 123
+    })
+    assert_equal(400, r_bad_param.status)
+    assert_equal("invalid_request", r_bad_param.error)
+  end
 end

@@ -2,6 +2,7 @@
 
 require_relative "../../core/principal"
 require_relative "token_issuer"
+require_relative "verified_token"
 
 module SQLQL
   module Adapters
@@ -72,7 +73,8 @@ module SQLQL
           role_attenuator: nil,
           max_delegation_depth: 3,
           ttl_seconds: nil,
-          audit_hook: nil
+          audit_hook: nil,
+          clock: nil
         )
           @subject_verifier = subject_verifier
           @token_issuer = token_issuer
@@ -87,6 +89,7 @@ module SQLQL
           @max_delegation_depth = max_delegation_depth
           @ttl_seconds = ttl_seconds
           @audit_hook = audit_hook
+          @clock = clock || (@token_issuer.respond_to?(:clock) ? @token_issuer.clock : -> { Time.now.to_i })
         end
 
         def exchange(params, env: nil)
@@ -134,17 +137,37 @@ module SQLQL
             return fail_exchange(400, "invalid_target", "requested audience or resource is not allowed")
           end
 
-          requested_scope = normalize_scope(params["scope"])
-          if !requested_scope.nil? && !scopes_allowed?(requested_scope)
+          raw_scope = params["scope"]
+          if !raw_scope.nil? && !raw_scope.is_a?(String)
+            return fail_exchange(400, "invalid_request", "scope must be a string")
+          end
+
+          requested_scopes = parse_scope_list(raw_scope)
+          if !requested_scopes.nil? && !scopes_allowed?(requested_scopes)
             return fail_exchange(400, "invalid_scope", "requested scope is not allowed")
           end
 
-          subject_principal, existing_act = verify_subject(subject_token, env)
+          subject_principal, existing_act, subject_meta = verify_subject(subject_token, env)
           if subject_principal.nil?
             return fail_exchange(400, "invalid_grant", "subject_token is invalid or expired")
           end
 
+          now = @clock.call.to_i
+          subject_exp = extract_expires_at(subject_meta)
+          if !subject_exp.nil? && subject_exp <= now
+            return fail_exchange(400, "invalid_grant", "subject_token is invalid or expired",
+                                 subject: subject_principal.actor)
+          end
+
+          scope_status, effective_scope, scope_error_desc = resolve_effective_scope(requested_scopes, subject_meta)
+          if scope_status == :invalid_grant
+            return fail_exchange(400, "invalid_grant", scope_error_desc, subject: subject_principal.actor)
+          elsif scope_status == :invalid_scope
+            return fail_exchange(400, "invalid_scope", scope_error_desc, subject: subject_principal.actor)
+          end
+
           actor_principal = nil
+          actor_exp = nil
           effective_principal = subject_principal
           act_claim = existing_act
 
@@ -154,10 +177,16 @@ module SQLQL
                                    subject: subject_principal.actor)
             end
 
-            actor_principal = verify_actor(actor_token, env)
+            actor_principal, actor_meta = verify_actor(actor_token, env)
             if actor_principal.nil?
               return fail_exchange(400, "invalid_grant", "actor_token is invalid or expired",
                                    subject: subject_principal.actor)
+            end
+
+            actor_exp = extract_expires_at(actor_meta)
+            if !actor_exp.nil? && actor_exp <= now
+              return fail_exchange(400, "invalid_grant", "actor_token is invalid or expired",
+                                   subject: subject_principal.actor, actor: actor_principal.actor)
             end
 
             if delegation_depth(existing_act) >= @max_delegation_depth
@@ -173,7 +202,7 @@ module SQLQL
             effective_principal = resolve_delegated_principal(
               subject_principal: subject_principal,
               actor_principal: actor_principal,
-              requested_scope: requested_scope,
+              requested_scope: effective_scope,
               requested_audience: target_audience
             )
             if effective_principal.nil?
@@ -187,7 +216,7 @@ module SQLQL
           if !@role_attenuator.nil?
             effective_principal = @role_attenuator.call(
               principal: effective_principal,
-              requested_scope: requested_scope,
+              requested_scope: effective_scope,
               requested_audience: target_audience
             )
             if effective_principal.nil?
@@ -196,11 +225,15 @@ module SQLQL
             end
           end
 
+          max_expires_at = [subject_exp, actor_exp].compact.min
+
           issued = @token_issuer.issue(
             principal: effective_principal,
             audience: target_audience,
-            scope: requested_scope,
+            scope: effective_scope,
             ttl_seconds: @ttl_seconds,
+            max_expires_at: max_expires_at,
+            now: now,
             act: act_claim,
             issued_token_type: requested_token_type
           )
@@ -212,7 +245,7 @@ module SQLQL
             acting_for: effective_principal.acting_for,
             role: effective_principal.role,
             audience: target_audience || @token_issuer.audience,
-            scope: requested_scope,
+            scope: effective_scope,
             jti: issued.jti,
             expires_at: issued.expires_at
           )
@@ -238,27 +271,79 @@ module SQLQL
         end
 
         def verify_subject(token, env)
-          existing_act = nil
-          if @token_issuer.respond_to?(:verify_payload)
-            payload = @token_issuer.verify_payload(token)
-            if !payload.nil?
-              existing_act = payload["act"] if payload["act"].is_a?(Hash)
-            end
-          end
+          verified = invoke_verifier_with_metadata(@subject_verifier, token, env)
+          return [nil, nil, nil] if verified.nil?
 
-          principal = invoke_verifier(@subject_verifier, token, env)
-          return [nil, nil] if principal.nil?
+          verified = enrich_self_issued_metadata(verified, token)
+          existing_act = extract_existing_act(verified)
 
-          if existing_act.nil? && !principal.acting_for.nil? && !principal.acting_for.empty?
-            existing_act = { "sub" => principal.actor }
-          end
-
-          [principal, existing_act]
+          [verified.principal, existing_act, verified]
         end
 
         def verify_actor(token, env)
           verifier = @actor_verifier || @subject_verifier
-          invoke_verifier(verifier, token, env)
+          verified = invoke_verifier_with_metadata(verifier, token, env)
+          return [nil, nil] if verified.nil?
+
+          verified = enrich_self_issued_metadata(verified, token)
+          [verified.principal, verified]
+        end
+
+        def invoke_verifier_with_metadata(verifier, token, env)
+          if verifier.respond_to?(:verify_with_metadata)
+            method_obj = verifier.method(:verify_with_metadata)
+            positional_count = method_obj.parameters.count { |type, _| type == :req || type == :opt }
+            has_rest = method_obj.parameters.any? { |type, _| type == :rest }
+            res = (has_rest || positional_count >= 2) ? verifier.verify_with_metadata(token, env) : verifier.verify_with_metadata(token)
+            return res if res.is_a?(VerifiedToken) && res.principal.is_a?(Core::Principal)
+            return VerifiedToken.new(principal: res) if res.is_a?(Core::Principal)
+
+            return nil
+          end
+
+          principal = invoke_verifier(verifier, token, env)
+          return nil if principal.nil?
+
+          VerifiedToken.new(principal: principal)
+        end
+
+        def enrich_self_issued_metadata(verified, token)
+          return verified if verified.self_issued?
+          return verified unless @token_issuer.respond_to?(:verify_payload)
+
+          claims = verified.claims
+          should_probe = claims.nil? || (claims.is_a?(Hash) && claims["iss"] == @token_issuer.issuer)
+          return verified unless should_probe
+
+          payload = @token_issuer.verify_payload(token)
+          return verified if payload.nil?
+
+          VerifiedToken.new(
+            principal: verified.principal,
+            expires_at: payload["exp"],
+            claims: payload,
+            self_issued: true
+          )
+        end
+
+        def extract_existing_act(verified)
+          if verified.self_issued? && verified.claims.is_a?(Hash) && verified.claims["act"].is_a?(Hash)
+            return verified.claims["act"]
+          end
+
+          principal = verified.principal
+          if !principal.acting_for.nil? && !principal.acting_for.empty?
+            return { "sub" => principal.actor }
+          end
+
+          nil
+        end
+
+        def extract_expires_at(verified)
+          return nil if verified.nil?
+
+          exp = verified.expires_at
+          exp.is_a?(Numeric) ? exp.floor : nil
         end
 
         def invoke_verifier(verifier, token, env)
@@ -320,18 +405,51 @@ module SQLQL
           target
         end
 
-        def normalize_scope(raw_scope)
+        def parse_scope_list(raw_scope)
           str = non_empty(raw_scope)
           return nil if str.nil?
 
           tokens = str.split(/\s+/).reject(&:empty?).uniq
-          tokens.empty? ? nil : tokens.join(" ")
+          tokens.empty? ? nil : tokens
         end
 
-        def scopes_allowed?(scope_str)
+        def scopes_allowed?(scopes)
           return true if @allowed_scopes.nil?
 
-          scope_str.split(" ").all? { |s| @allowed_scopes.include?(s) }
+          scopes.all? { |s| @allowed_scopes.include?(s) }
+        end
+
+        def resolve_effective_scope(requested_scopes, subject_meta)
+          claims = subject_meta&.claims
+          if claims.is_a?(Hash) && claims.key?("scope")
+            raw_subject_scope = claims["scope"]
+            unless raw_subject_scope.is_a?(String)
+              return [:invalid_grant, nil, "subject_token has invalid scope claim"]
+            end
+
+            subject_scopes = raw_subject_scope.strip.split(/\s+/).reject(&:empty?).uniq
+            if subject_scopes.empty?
+              return [:invalid_scope, nil, "subject_token carries no usable scope"]
+            end
+
+            if requested_scopes.nil?
+              inherited = @allowed_scopes.nil? ? subject_scopes : subject_scopes.select { |s| @allowed_scopes.include?(s) }
+              if inherited.empty?
+                return [:invalid_scope, nil, "subject_token scope is not allowed for exchange"]
+              end
+
+              return [:ok, inherited.join(" "), nil]
+            end
+
+            unless requested_scopes.all? { |s| subject_scopes.include?(s) }
+              return [:invalid_scope, nil, "requested scope exceeds subject_token scope"]
+            end
+
+            return [:ok, requested_scopes.join(" "), nil]
+          end
+
+          effective = requested_scopes.nil? ? nil : requested_scopes.join(" ")
+          [:ok, effective, nil]
         end
 
         def non_empty(value)

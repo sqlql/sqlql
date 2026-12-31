@@ -5,6 +5,7 @@ require "json"
 require "openssl"
 require_relative "../../core/principal"
 require_relative "jwks"
+require_relative "verified_token"
 
 module SQLQL
   module Adapters
@@ -64,12 +65,24 @@ module SQLQL
         end
 
         def verify(token)
+          verify_with_metadata(token)&.principal
+        end
+
+        def verify_with_metadata(token, _env = nil)
           return nil if @trust_policy.nil?
 
           claims = verify_claims(token)
           return nil if claims.nil?
 
-          @trust_policy.resolve(claims)
+          principal = @trust_policy.resolve(claims)
+          return nil if principal.nil?
+
+          VerifiedToken.new(
+            principal: principal,
+            expires_at: claims.expires_at,
+            claims: claims.claims,
+            self_issued: false
+          )
         end
 
         def verify_claims(token)
@@ -232,7 +245,34 @@ module SQLQL
           nil
         end
 
+        def verify_with_metadata(token, env = nil)
+          @authenticators.each do |auth|
+            result = invoke_with_metadata(auth, token, env)
+            return result unless result.nil?
+          end
+          nil
+        end
+
         private
+
+        def invoke_with_metadata(auth, token, env)
+          if auth.respond_to?(:verify_with_metadata)
+            method_obj = auth.method(:verify_with_metadata)
+            positional_count = method_obj.parameters.count { |type, _| type == :req || type == :opt }
+            has_rest = method_obj.parameters.any? { |type, _| type == :rest }
+            res = (has_rest || positional_count >= 2) ? auth.verify_with_metadata(token, env) : auth.verify_with_metadata(token)
+            return res if res.is_a?(VerifiedToken)
+            return VerifiedToken.new(principal: res) if res.is_a?(Core::Principal)
+
+            return nil
+          end
+
+          res = invoke(auth, token, env)
+          return res if res.is_a?(VerifiedToken)
+          return VerifiedToken.new(principal: res) if res.is_a?(Core::Principal)
+
+          nil
+        end
 
         def invoke(auth, token, env)
           arity = auth.respond_to?(:arity) ? auth.arity : auth.method(:call).arity
@@ -278,6 +318,10 @@ module SQLQL
         end
 
         def call(raw_token)
+          verify_with_metadata(raw_token)&.principal
+        end
+
+        def verify_with_metadata(raw_token, _env = nil)
           return nil unless raw_token.is_a?(String) && !raw_token.empty?
 
           candidate = Digest::SHA256.hexdigest(raw_token)
@@ -295,7 +339,12 @@ module SQLQL
           return nil if matched.nil?
           return nil if !matched[:expires_at].nil? && now > matched[:expires_at]
 
-          matched[:principal]
+          VerifiedToken.new(
+            principal: matched[:principal],
+            expires_at: matched[:expires_at],
+            claims: nil,
+            self_issued: false
+          )
         end
       end
     end

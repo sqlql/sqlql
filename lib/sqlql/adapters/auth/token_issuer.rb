@@ -4,6 +4,7 @@ require "json"
 require "securerandom"
 require_relative "../../core/principal"
 require_relative "jwks"
+require_relative "verified_token"
 
 module SQLQL
   module Adapters
@@ -45,7 +46,7 @@ module SQLQL
         CONTEXT_KEY_PATTERN = /\A[a-zA-Z_][a-zA-Z0-9_]*\z/
         RESERVED_CLAIMS = %w[iss sub aud iat nbf exp jti sqlql_role sqlql_ctx act scope].freeze
 
-        attr_reader :issuer, :audience, :signing_key, :default_ttl_seconds, :max_ttl_seconds
+        attr_reader :issuer, :audience, :signing_key, :default_ttl_seconds, :max_ttl_seconds, :clock
 
         def initialize(
           issuer:,
@@ -89,15 +90,30 @@ module SQLQL
           audience: nil,
           scope: nil,
           ttl_seconds: nil,
+          max_expires_at: nil,
+          now: nil,
           act: nil,
           issued_token_type: TOKEN_TYPE_ACCESS,
           extra_claims: nil
         )
           raise ArgumentError, "principal must be a SQLQL::Core::Principal" unless principal.is_a?(Core::Principal)
 
-          now = @clock.call
+          current_time = (now.nil? ? @clock.call : now).to_i
           ttl = resolve_ttl(ttl_seconds)
-          exp = now + ttl
+          exp = current_time + ttl
+
+          unless max_expires_at.nil?
+            raise ArgumentError, "max_expires_at must be Numeric" unless max_expires_at.is_a?(Numeric)
+
+            max_exp = max_expires_at.floor
+            raise ArgumentError, "max_expires_at must be in the future" if max_exp <= current_time
+
+            if max_exp < exp
+              exp = max_exp
+              ttl = exp - current_time
+            end
+          end
+
           jti = SecureRandom.uuid
           target_aud = (audience.nil? || audience.to_s.empty?) ? @audience : audience.to_s
 
@@ -113,8 +129,8 @@ module SQLQL
             "iss" => @issuer,
             "sub" => sub,
             "aud" => target_aud,
-            "iat" => now,
-            "nbf" => now,
+            "iat" => current_time,
+            "nbf" => current_time,
             "exp" => exp,
             "jti" => jti
           }
@@ -155,10 +171,22 @@ module SQLQL
         end
 
         def verify(token, expected_audience: nil)
+          verify_with_metadata(token, expected_audience: expected_audience)&.principal
+        end
+
+        def verify_with_metadata(token, _env = nil, expected_audience: nil)
           payload = verify_payload(token, expected_audience: expected_audience)
           return nil if payload.nil?
 
-          principal_from_payload(payload)
+          principal = principal_from_payload(payload)
+          return nil if principal.nil?
+
+          VerifiedToken.new(
+            principal: principal,
+            expires_at: payload["exp"],
+            claims: payload,
+            self_issued: true
+          )
         end
 
         # Returns decoded verified payload hash (useful for reading `act`, `scope`, `jti`).
