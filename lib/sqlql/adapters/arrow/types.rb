@@ -2,6 +2,7 @@
 
 require "date"
 require "json"
+require_relative "temporal"
 
 module SQLQL
   module Adapters
@@ -150,10 +151,21 @@ module SQLQL
           when "text", "varchar", "character varying", "bpchar", "char", "character", "name"
             UTF8
           when "unknown", ""
-            infer_from_values(values)
+            if col.pg_oid.nil?
+              infer_from_values(values)
+            else
+              field_meta = { "sqlql.pg_type" => "unknown", "sqlql.pg_oid" => col.pg_oid.to_s }
+              UTF8
+            end
           else
             field_meta = { "sqlql.pg_type" => pg_type }
             UTF8
+          end
+
+          if [:date32, :time64_us, :timestamp_us].include?(type.kind) &&
+              values.any? { |v| !v.nil? && Temporal.convert(type.kind, v).nil? }
+            type = UTF8
+            field_meta = { "sqlql.pg_type" => pg_type }
           end
 
           if type == UTF8 && (pg_type == "numeric" || pg_type == "decimal")

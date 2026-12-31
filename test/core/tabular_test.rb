@@ -163,4 +163,9 @@ class TabularQueryTest < Test::Unit::TestCase
     assert_equal(%w[id name], res.tabular.columns.map { |c| c.name })
     assert_equal(%w[bigint text], res.tabular.columns.map { |c| c.pg_type })
   end
+
+  def test_symbol_keys_and_explicit_string_values
+    rows = [{ a: false, b: 1 }, { "a" => nil, a: true, "b" => false, b: 2 }]
+    assert_equal([[false, nil], [1, false]], SQLQL::Core::TabularResult.from_rows(rows).column_values)
+  end
 end

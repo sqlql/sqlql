@@ -519,6 +519,29 @@ class PostgresIntegrationTest < Test::Unit::TestCase
     cleanup.close
   end
 
+  def test_arrow_file_preserves_postgres_special_values_and_unregistered_oid
+    conn = PG.connect(host: @sock_dir, user: "sqlql_reader", dbname: "sqlql_test")
+    executor = SQLQL::Adapters::Pg::Executor.new(read_connection: conn)
+    table = executor.execute_tabular(<<~SQL)
+      SELECT 'infinity'::date AS d, '24:00:00'::time AS t,
+             '0001-01-01 00:00:00 BC'::timestamp AS ancient,
+             '294276-12-31 00:00:00'::timestamp AS distant,
+             ARRAY[1,2] AS ids, point(1,2) AS location
+    SQL
+    arrow = SQLQL::Adapters::Arrow
+    result = arrow.decode_file(arrow.encode_file(table))
+    assert_equal(["infinity"], result.column("d"))
+    assert_equal(["24:00:00"], result.column("t"))
+    assert_equal([-62_167_219_200_000_000], result.column("ancient"))
+    assert_equal(["294276-12-31 00:00:00"], result.column("distant"))
+    assert_equal(["{1,2}"], result.column("ids"))
+    assert_equal("int4[]", result.schema.fields[4].metadata["sqlql.pg_type"])
+    assert_equal(["(1,2)"], result.column("location"))
+    assert_equal("600", result.schema.fields[5].metadata["sqlql.pg_oid"])
+  ensure
+    conn&.close
+  end
+
   def test_arrow_ipc_stream_and_file_end_to_end_against_real_postgresql
     @super_conn.exec(<<~SQL)
       DROP TABLE IF EXISTS public.arrow_metrics;

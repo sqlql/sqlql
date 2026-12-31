@@ -6,6 +6,63 @@ require "sqlql/core/tabular"
 require "sqlql/adapters/arrow"
 
 class ArrowIPCTest < Test::Unit::TestCase
+  Arrow = SQLQL::Adapters::Arrow
+
+  def round_trip_column(type, values, oid: nil)
+    col = SQLQL::Core::TabularColumn.new(name: "x", pg_type: type, pg_oid: oid)
+    table = SQLQL::Core::TabularResult.new(columns: [col], column_values: [values])
+    result = Arrow.decode_stream(Arrow.encode_stream(table, batch_size: 1))
+    [result.schema.fields.first, result.column("x")]
+  end
+
+  def test_unknown_oid_bypasses_inference_even_for_empty_results
+    [[], [nil], [true], [42]].each do |values|
+      field, decoded = round_trip_column("unknown", values, oid: 65000)
+      assert_equal(Arrow::Types::UTF8, field.type)
+      assert_equal({ "sqlql.pg_type" => "unknown", "sqlql.pg_oid" => "65000" }, field.metadata)
+      assert_equal(values.map { |v| v&.to_s }, decoded)
+    end
+  end
+
+  def test_special_temporal_values_preserve_whole_column_across_batches
+    {
+      "date" => ["2024-01-01", nil, "infinity"],
+      "timestamp" => ["2000-01-01 00:00:00", "-infinity"],
+      "timestamptz" => ["294247-01-10 13:00:54.775808+09"],
+      "time" => ["00:00:00", "24:00:00"]
+    }.each do |type, values|
+      field, decoded = round_trip_column(type, values)
+      assert_equal(Arrow::Types::UTF8, field.type)
+      assert_equal({ "sqlql.pg_type" => type }, field.metadata)
+      assert_equal(values, decoded)
+    end
+  end
+
+  def test_gregorian_dates_and_timestamp_limits_after_offset
+    dates = ["0001-01-01 BC", "1582-10-10", "10000-01-01"]
+    assert_equal(%w[0000-01-01 1582-10-10 10000-01-01], round_trip_column("date", dates).last.map(&:to_s))
+    times = ["294247-01-10 13:00:54.775807+09", "290309-12-21 19:59:05.224192+00 BC"]
+    assert_equal([(1 << 63) - 1, -(1 << 63)], round_trip_column("timestamptz", times).last)
+  end
+
+  def test_invalid_time_is_rejected
+    %w[24:00:01 12:60:00 12:00:60].each do |value|
+      assert_raise(Arrow::EncodeError) { round_trip_column("time", [value]) }
+    end
+  end
+
+  def test_decimal_exponents_and_rounding
+    values = [0.00001, -1.25e-4, "0.1234e2", ".5", "1.", "5e-6", "1e-999999999"]
+    assert_equal(%w[0.00001 -0.00013 12.34000 0.50000 1.00000 0.00001 0.00000],
+                 round_trip_column("numeric(10,5)", values).last)
+  end
+
+  def test_decimal_precision_checked_before_packing
+    ["999.995", "1e999999999", "1" * 1000 + ".555"].each do |value|
+      assert_raise(Arrow::EncodeError) { round_trip_column("numeric(5,2)", [value]) }
+    end
+  end
+
   def build_all_types_tabular
     cols = [
       SQLQL::Core::TabularColumn.new(name: "b", pg_type: "bool", pg_oid: 16),

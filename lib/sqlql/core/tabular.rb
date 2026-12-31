@@ -64,9 +64,12 @@ module SQLQL
         end
 
         col_values = columns.map do |col|
+          symbol = col.name.to_sym
           values = []
           rows.each do |row|
-            values << (row.is_a?(Hash) ? row[col.name] : nil)
+            values << if row.is_a?(Hash)
+              row.key?(col.name) ? row[col.name] : row[symbol]
+            end
           end
           values
         end

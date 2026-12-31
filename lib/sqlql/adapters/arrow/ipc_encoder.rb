@@ -43,12 +43,9 @@ module SQLQL
         DATE_UNIT_DAY = 0
         TIME_UNIT_MICROSECOND = 2
 
-        EPOCH_DATE = Date.new(1970, 1, 1)
         MAX_INT32_BYTES = 0x7FFF_FFFF
 
-        TIMESTAMP_RE = /\A(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:(Z|z)|([+-])(\d{2})(?::?(\d{2})(?::?(\d{2}))?)?)?\z/
-        TIME_RE = /\A(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?\z/
-        DECIMAL_RE = /\A([+-])?(\d+)(?:\.(\d+))?\z/
+        DECIMAL_RE = /\A([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?\z/
 
         def initialize(batch_size: DEFAULT_BATCH_SIZE)
           unless batch_size.is_a?(Integer) && batch_size > 0
@@ -345,13 +342,11 @@ module SQLQL
           when :float64
             [null_count, [validity, encode_fixed_values(values, length, "E") { |v| parse_float(v) }]]
           when :date32
-            [null_count, [validity, encode_fixed_values(values, length, "l<") { |v| parse_date32(v) }]]
-          when :time64_us
-            [null_count, [validity, encode_fixed_values(values, length, "q<") { |v| parse_time64_us(v) }]]
-          when :timestamp_us
-            [null_count, [validity, encode_fixed_values(values, length, "q<") { |v| parse_timestamp_us(v) }]]
+            [null_count, [validity, encode_fixed_values(values, length, "l<") { |v| Temporal.convert(type.kind, v) }]]
+          when :time64_us, :timestamp_us
+            [null_count, [validity, encode_fixed_values(values, length, "q<") { |v| Temporal.convert(type.kind, v) }]]
           when :decimal128
-            [null_count, [validity, encode_decimal128_values(values, length, type.scale)]]
+            [null_count, [validity, encode_decimal128_values(values, length, type)]]
           when :utf8
             offsets_buf, data_buf = encode_variable_bytes(values, length) { |v| coerce_utf8(v) }
             [null_count, [validity, offsets_buf, data_buf]]
@@ -405,12 +400,12 @@ module SQLQL
           nums.pack("#{pack_fmt}*")
         end
 
-        def encode_decimal128_values(values, length, scale)
+        def encode_decimal128_values(values, length, type)
           out = +"".b
           i = 0
           while i < length
             v = values[i]
-            n = v.nil? ? 0 : parse_decimal_unscaled(v, scale)
+            n = v.nil? ? 0 : parse_decimal_unscaled(v, type)
             low = n & 0xFFFF_FFFF_FFFF_FFFF
             high = (n >> 64) & 0xFFFF_FFFF_FFFF_FFFF
             out << [low, high].pack("Q<Q<")
@@ -474,73 +469,31 @@ module SQLQL
           raise EncodeError, "invalid float value: #{v.inspect}"
         end
 
-        def parse_date32(v)
-          return (v - EPOCH_DATE).to_i if v.is_a?(Date)
+        def parse_decimal_unscaled(v, type)
+          m = DECIMAL_RE.match(v.to_s.strip)
+          raise EncodeError, "invalid decimal value" unless m
 
-          (Date.iso8601(v.to_s.strip) - EPOCH_DATE).to_i
-        rescue Date::Error
-          raise EncodeError, "invalid date value: #{v.inspect}"
-        end
+          fraction = m[3] || m[4] || ""
+          digits = (m[2].to_s + fraction).sub(/\A0+/, "")
+          return 0 if digits.empty?
 
-        def parse_time64_us(v)
-          m = TIME_RE.match(v.to_s.strip)
-          raise EncodeError, "invalid time value: #{v.inspect}" unless m
-
-          hh = m[1].to_i
-          mm = m[2].to_i
-          ss = m[3].to_i
-          us = parse_fraction_us(m[4])
-          ((hh * 3600) + (mm * 60) + ss) * 1_000_000 + us
-        end
-
-        def parse_timestamp_us(v)
-          if v.is_a?(Time)
-            return (v.tv_sec * 1_000_000) + v.tv_usec
+          # Bound the output before converting digits or padding with zeros.
+          exponent = m[5].to_s.sub(/\A[+-]?0*/, "")
+          if exponent.length > 10
+            return 0 if m[5].start_with?("-")
+            raise EncodeError, "decimal exceeds precision"
           end
+          shift = m[5].to_s.start_with?("-") ? -exponent.to_i : exponent.to_i
+          keep = digits.length + shift + type.scale - fraction.length
+          return 0 if keep < 0
+          raise EncodeError, "decimal exceeds precision" if keep > type.precision
 
-          m = TIMESTAMP_RE.match(v.to_s.strip)
-          raise EncodeError, "invalid timestamp value: #{v.inspect}" unless m
+          magnitude = digits[0, keep].ljust(keep, "0").to_i
+          # PostgreSQL numeric rounds ties away from zero.
+          magnitude += 1 if digits.getbyte(keep).to_i >= "5".ord
+          raise EncodeError, "decimal exceeds precision" if magnitude >= 10**type.precision
 
-          days = (Date.new(m[1].to_i, m[2].to_i, m[3].to_i) - EPOCH_DATE).to_i
-          sec_of_day = (m[4].to_i * 3600) + (m[5].to_i * 60) + m[6].to_i
-          us = parse_fraction_us(m[7])
-
-          tz_offset_sec = if m[9]
-            sign = m[9] == "-" ? -1 : 1
-            tz_h = m[10].to_i
-            tz_m = m[11] ? m[11].to_i : 0
-            tz_s = m[12] ? m[12].to_i : 0
-            sign * ((tz_h * 3600) + (tz_m * 60) + tz_s)
-          else
-            0
-          end
-
-          (((days * 86_400) + sec_of_day - tz_offset_sec) * 1_000_000) + us
-        rescue Date::Error
-          raise EncodeError, "invalid timestamp value: #{v.inspect}"
-        end
-
-        def parse_fraction_us(frac)
-          return 0 if frac.nil? || frac.empty?
-
-          frac.ljust(6, "0")[0, 6].to_i
-        end
-
-        def parse_decimal_unscaled(v, scale)
-          s = v.to_s.strip
-          m = DECIMAL_RE.match(s)
-          raise EncodeError, "invalid decimal value: #{v.inspect}" unless m
-
-          neg = m[1] == "-"
-          int_part = m[2].to_i
-          frac_str = (m[3] || "")
-          if frac_str.length > scale
-            frac_str = frac_str[0, scale]
-          else
-            frac_str = frac_str.ljust(scale, "0")
-          end
-          mag = (int_part * (10**scale)) + (scale > 0 ? frac_str.to_i : 0)
-          neg ? -mag : mag
+          m[1] == "-" ? -magnitude : magnitude
         end
 
         def coerce_utf8(v)

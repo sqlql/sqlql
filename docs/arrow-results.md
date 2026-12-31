@@ -102,6 +102,12 @@ app = SQLQL::Adapters::Rack::App.new(
 | `json` (114), `jsonb` (3802) | `Utf8` | JSON text with field metadata `sqlql.pg_type=json` / `jsonb` |
 | Other / custom OIDs (enums, arrays, `inet`, `interval`, etc.) | `Utf8` | Lossless PG text representation with `sqlql.pg_type` metadata |
 
+An unregistered OID yields `Utf8` with `sqlql.pg_type=unknown` and the original `sqlql.pg_oid`, even for an empty result. Only columns without an OID and without a known type use Ruby value inference.
+
+Dates and timestamps use the proleptic Gregorian calendar, including BC and expanded years. If any batch contains an infinity, a timestamp outside signed 64-bit microseconds after timezone adjustment, or a time of `24:00:00`, the entire affected column uses `Utf8` with `sqlql.pg_type`. This preserves PostgreSQL text and keeps the schema consistent across batches.
+
+JSON-only executors may supply symbol keys. A matching string key takes precedence even when its value is null or false. Bounded decimals accept scientific notation, round ties away from zero at the declared scale, and raise `EncodeError` if the rounded result exceeds the declared precision.
+
 Columns with zero nulls omit the physical validity bitmap (`Buffer.length = 0`), per the Arrow IPC specification. Zero-row results emit a `Schema` message (plus empty `recordBatches` in File format) so analytical clients still receive the exact column schema.
 
 ## Usage Examples

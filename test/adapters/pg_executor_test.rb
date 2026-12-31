@@ -328,4 +328,9 @@ class PgExecutorTest < Test::Unit::TestCase
     reader&.join
     writer&.join
   end
+
+  def test_postgres_text_fallback_type_names
+    types = SQLQL::Adapters::Pg::Executor::PG_OID_TYPES
+    assert_equal(%w[inet int4[] text[] interval timetz], types.values_at(869, 1007, 1009, 1186, 1266))
+  end
 end

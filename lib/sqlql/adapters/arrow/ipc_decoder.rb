@@ -66,7 +66,7 @@ module SQLQL
 
       # Pure-Ruby Apache Arrow IPC (V5) Stream and File decoder.
       class IPCDecoder
-        EPOCH_DATE = Date.new(1970, 1, 1)
+        EPOCH_DATE = Temporal::EPOCH
 
         def decode_stream(bytes)
           buf = bytes.b
