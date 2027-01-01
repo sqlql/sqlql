@@ -3,6 +3,7 @@
 require_relative "../test_helper"
 require "json"
 require "rack"
+require "securerandom"
 require "sqlql/adapters/pg_query/parser"
 require "sqlql/adapters/rack/app"
 require "sqlql/adapters/http_signature"
@@ -105,6 +106,26 @@ class RackAppHTTPSignatureTest < Test::Unit::TestCase
     assert_equal(200, res.status)
     assert_equal({ "result" => { "renamed_id" => 7 } }, JSON.parse(res.body))
     assert_equal([{ "user_id" => 7 }], @handled)
+  end
+
+  def test_replayed_command_is_executed_once
+    signer = HS::Signer.new(key: @client_key, nonce_generator: -> { SecureRandom.uuid }, clock: -> { NOW })
+    verifier = HS::Verifier.new(
+      key_resolver: HS::StaticKeyResolver.new([@client_key]),
+      replay_guard: HS::MemoryReplayGuard.new(clock: -> { NOW }),
+      clock: -> { NOW }
+    )
+    app = build_app(signature_verifier: verifier)
+    captured = command_options(signer: signer)
+
+    assert_equal(200, app.post("/sqlql/commands/rename_user", captured).status)
+    replay = app.post("/sqlql/commands/rename_user", captured)
+    assert_equal(401, replay.status)
+    assert_equal({ "error" => "invalid or missing HTTP message signature" }, JSON.parse(replay.body))
+    assert_equal(1, @handled.length)
+
+    assert_equal(200, app.post("/sqlql/commands/rename_user", command_options(signer: signer)).status)
+    assert_equal(2, @handled.length)
   end
 
   def test_unsigned_command_is_rejected_before_authentication_and_execution

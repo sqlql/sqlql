@@ -13,14 +13,18 @@ module SQLQL
       DEFAULT_RESPONSE_COMPONENTS = %w[@status content-type content-digest].freeze
 
       # Outcome of a verification. On failure only `reason` (and `label`, if
-      # one was being examined) is meaningful.
+      # one was being examined) is meaningful. `valid_until` is the last second
+      # at which the verifier would still accept this signature, which is how
+      # long a replay guard has to remember it.
       Verification = Data.define(
-        :ok, :reason, :label, :keyid, :algorithm, :components, :created, :expires, :nonce, :tag
+        :ok, :reason, :label, :keyid, :algorithm, :components, :created, :expires, :nonce, :tag,
+        :valid_until
       ) do
         def self.failure(reason, label: nil)
           new(
             ok: false, reason: reason, label: label, keyid: nil, algorithm: nil,
-            components: [], created: nil, expires: nil, nonce: nil, tag: nil
+            components: [], created: nil, expires: nil, nonce: nil, tag: nil,
+            valid_until: nil
           )
         end
 
@@ -45,7 +49,8 @@ module SQLQL
       #   only agree with it.
       # * A covered `content-digest` is checked against the actual body.
       # * `replay_guard`, if given, is called with the successful Verification
-      #   and may veto it (for example by remembering `keyid` + `nonce`).
+      #   and may veto it. MemoryReplayGuard and Pg::ReplayGuard accept each
+      #   `keyid` + `nonce` pair once.
       class Verifier
         def initialize(
           key_resolver:,
@@ -165,7 +170,8 @@ module SQLQL
           verification = Verification.new(
             ok: true, reason: nil, label: label, keyid: keyid, algorithm: key.algorithm,
             components: components, created: created, expires: params["expires"],
-            nonce: params["nonce"], tag: params["tag"]
+            nonce: params["nonce"], tag: params["tag"],
+            valid_until: valid_until(created, params["expires"])
           )
           raise Error, :replayed if !@replay_guard.nil? && !@replay_guard.call(verification)
 
@@ -180,6 +186,11 @@ module SQLQL
           return if expires.nil?
           raise Error, :missing_parameter unless expires.is_a?(Integer)
           raise Error, :expired if now > expires + @clock_skew_seconds
+        end
+
+        # Mirrors the upper bounds enforced by check_freshness.
+        def valid_until(created, expires)
+          [created + @max_age_seconds, expires].compact.min + @clock_skew_seconds
         end
 
         def read_rack_body(env)

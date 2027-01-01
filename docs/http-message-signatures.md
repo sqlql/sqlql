@@ -53,6 +53,28 @@ end
 
 Without such a binding, a valid signature only says "some registered key signed this", not "the caller identified by the token signed this".
 
+### Refusing replayed requests
+
+Without a `replay_guard`, a captured signed request can be sent again until it goes stale (about five minutes by default). Configure one when accepting signed Commands:
+
+```ruby
+require "sqlql/adapters/pg/replay_guard"
+
+guard = SQLQL::Adapters::Pg::ReplayGuard.new(
+  connection_factory: -> { PG.connect(ENV.fetch("SQLQL_WRITE_URL")) }
+)
+
+HS::Verifier.new(key_resolver: keys, required_tag: "sqlql", replay_guard: guard)
+```
+
+- `Pg::ReplayGuard` is shared by every process using the database. Put the output of `Pg::ReplayGuard.create_table_sql` in a migration and grant the connecting role `SELECT, INSERT, DELETE` on the table (`public.sqlql_signature_nonces`, or pass `table:`). It needs its own connection to the primary. Set connection and statement timeouts in the factory. Database errors refuse the request.
+- `HS::MemoryReplayGuard.new` keeps nonces in the process. Use it only with a single process; they are also lost on restart.
+
+Both apply to every signature that is presented, including optional ones on Queries:
+
+- Clients must send a unique `nonce`: `HS::Signer.new(key: client_key, tag: "sqlql", nonce_generator: -> { SecureRandom.uuid })`. A signature without one is refused (`:missing_nonce`).
+- The nonce is used up during verification, before authentication and execution. Every retry, including one after a timeout or a `401`, has to be signed again. This stops replays; it does not make a Command idempotent.
+
 ### Signing responses
 
 ```ruby
@@ -95,7 +117,7 @@ RFC 9421 intentionally leaves "what must be signed" and "how fresh" to the appli
 | Required parameters | `created` and `keyid` | Needed for freshness and key lookup. |
 | Freshness | `max_age_seconds: 300`, `clock_skew_seconds: 30`, `expires` honoured | Bounds the replay window without a server-side store. |
 | Audience | `required_tag:` (off by default) | The `tag` parameter keeps a signature made for another application from being accepted here. |
-| Replay | `replay_guard:` hook (off by default) | Called with the successful `Verification`; return false to veto (e.g. after remembering `keyid` + `nonce`). |
+| Replay | `replay_guard:` (off by default) | `Pg::ReplayGuard` or `MemoryReplayGuard` accept each `keyid` + `nonce` once, remembered until `Verification#valid_until`. Any callable works: it gets the successful `Verification` and returns false to veto. |
 | Multiple signatures | First label that satisfies the whole policy wins; at most `max_signatures: 4` are examined | Proxies may add their own signatures. The bound keeps verification cost predictable. |
 | Required response coverage | `@status`, `content-type`, `content-digest` | Status and body are what a consumer acts on. |
 
@@ -122,6 +144,6 @@ Rack-specific limits: field names containing `_` cannot be signed (Rack cannot t
 1. **Key distribution (shared with #8).** `Key.from_jwk` accepts public JWKs, but the JWKS fetch-and-cache logic is still private to `OIDCVerifier`. Extracting it into a shared JWKS source would give both features one key-rotation story. Should the server also publish its response-signing keys at a JWKS endpoint?
 2. **Principal binding.** The env-based binding above is a building block. A first-class form could live in `TrustPolicy`, e.g. honouring a `cnf` claim (RFC 7800) so an OIDC token names the key allowed to sign with it.
 3. **Request–response binding.** A response signature currently proves "SQLQL produced this body", not "…in answer to that query". RFC 9421 Section 2.4 (`;req`) can bind the two; it needs the component-parameter support listed above.
-4. **Replay protection for Commands.** Is the 5-minute freshness window enough, or should SQLQL ship a nonce store (in-memory / PostgreSQL) behind `replay_guard`?
+4. **Replay protection by default.** The guards are opt-in. Should `Rack::App` refuse to start when signed Commands are required without one?
 5. **Audit trail.** Recording the verified `keyid` in `Core::AuditEvent` would make "who signed this Command" queryable. That is a change to the Spinelable core, so it is left out of the prototype.
 6. **Arrow results (#9).** `Content-Digest` covers arbitrary bytes, so a buffered Arrow IPC body can be signed as-is. A streamed body would need trailers or per-batch signing.
