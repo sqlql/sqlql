@@ -116,6 +116,25 @@ SQLQL's operations are dynamic: `sql` is free text and Commands are registered a
 
 The dispatcher is the part meant to last. A Connect or gRPC binding would be a second small adapter on top of it, and server streaming there is the natural home for `EMIT CHANGES`.
 
+## Prototype verification
+
+At `b512b30`, the [Ruby 3.4.13 CI run](https://github.com/sqlql/sqlql/actions/runs/52230766263/job/161517832592)
+reported 138 tests, 978 assertions and one omission. CI installs PostgreSQL
+but has no Spinel setup step. Its log gives only the count. Running the suite
+locally with PostgreSQL available and `spinel` hidden reproduced those counts
+and identified the omitted test as
+[`SpinelNativePgTest#test_spinel_native_binary_executes_sqlql_core_against_real_postgresql_via_libpq_ffi`](../test/integration/spinel_native_pg_test.rb#L45-L51).
+
+With Spinel and PostgreSQL 18.7 available on Ruby 4.0.10, that test passed
+all eight assertions. The full suite passed (138 tests, 986 assertions,
+zero omissions), as did Spinelable lint (13 files). The JSON-RPC handler and
+Rack tests passed separately (36 tests, 122 assertions). To rerun them:
+
+```sh
+bundle exec rake test 'TEST=test/adapters/*json_rpc*test.rb'
+bundle exec rake TESTOPTS=-v
+```
+
 ## Not done
 
 - Live Query over RPC.
