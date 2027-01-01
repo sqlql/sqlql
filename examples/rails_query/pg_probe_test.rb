@@ -19,8 +19,6 @@ require "pg"
 require "rack"
 require "timeout"
 require "tmpdir"
-# rack/app references Core::Principal without requiring it (see README).
-require "sqlql/core/principal"
 require "sqlql/adapters/pg_query/parser"
 require "sqlql/adapters/pg/executor"
 require "sqlql/adapters/rack/app"
