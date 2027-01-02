@@ -29,6 +29,7 @@ sqlql/
 │       │   ├── pg/              # CRuby `pg` gem executor & connection pool
 │       │   ├── cdc/             # pg_notify / pg_logical (pgoutput) / fanout brokers
 │       │   ├── rack/            # Rack HTTP + SSE endpoint
+│       │   ├── http_signature/  # HTTP Message Signatures (RFC 9421) verifier & signer
 │       │   ├── rails/           # Rails Engine mount + schema import + Ruby commands
 │       │   ├── mcp/             # Auto-generated MCP server (describe_schema/query/run_command)
 │       │   └── spinel_ffi/      # Future: libpq / libpg_query FFI adapters for matz/spinel

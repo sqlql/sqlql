@@ -78,6 +78,7 @@ bundle exec rake lint:spinel
 - [docs/vision.md](docs/vision.md) — Concept, use cases, and core pillars
 - [docs/architecture.md](docs/architecture.md) — Module boundaries, CQRS/CDC/Cloud design, and roadmap
 - [docs/oidc-token-exchange.md](docs/oidc-token-exchange.md) — Opt-in OIDC discovery, JWT issuance, and RFC 8693 token exchange (prototype)
+- [docs/http-message-signatures.md](docs/http-message-signatures.md) — Experimental HTTP Message Signatures (RFC 9421): signed Command requests and signed responses
 - [docs/spinelable.md](docs/spinelable.md) — Spinelable coding conventions and two-layer verification
 - [examples/fluxpinel/](examples/fluxpinel/) — Fluxpinel showcase: the unmodified `lib/sqlql/core/` AOT-compiled by Spinel, driven by a dynamic Ruby DSL in the same executable (measured vs CRuby)
 - [docs/journal/2026-12-04-phase2-and-design-notes.md](docs/journal/2026-12-04-phase2-and-design-notes.md) — Design notes (Auth/WIF, CommandDSL, Forward-only migrations)
