@@ -44,6 +44,10 @@ module SQLQL
         TIME_UNIT_MICROSECOND = 2
 
         MAX_INT32_BYTES = 0x7FFF_FFFF
+        INT16_RANGE = (-(1 << 15)..(1 << 15) - 1)
+        INT32_RANGE = (-(1 << 31)..(1 << 31) - 1)
+        INT64_RANGE = (-(1 << 63)..(1 << 63) - 1)
+        UINT32_RANGE = (0..(1 << 32) - 1)
 
         DECIMAL_RE = /\A([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?\z/
 
@@ -67,6 +71,10 @@ module SQLQL
 
           out << EOS_MARKER
           out
+        rescue EncodingError, JSON::GeneratorError => e
+          # Text PostgreSQL returned in an unconvertible encoding (SQL_ASCII) or
+          # JSON that cannot be represented. Values stay out of the message.
+          raise EncodeError, "value cannot be represented in Arrow (#{e.class})"
         end
 
         def encode_file(tabular, metadata: nil)
@@ -92,6 +100,10 @@ module SQLQL
           out << [footer_fb.bytesize].pack("l<")
           out << FILE_MAGIC
           out
+        rescue EncodingError, JSON::GeneratorError => e
+          # Text PostgreSQL returned in an unconvertible encoding (SQL_ASCII) or
+          # JSON that cannot be represented. Values stay out of the message.
+          raise EncodeError, "value cannot be represented in Arrow (#{e.class})"
         end
 
         private
@@ -330,13 +342,13 @@ module SQLQL
           when :bool
             [null_count, [validity, encode_bool_values(values, length)]]
           when :int16
-            [null_count, [validity, encode_fixed_values(values, length, "s<") { |v| parse_int(v) }]]
+            [null_count, [validity, encode_fixed_values(values, length, "s<") { |v| parse_int(v, INT16_RANGE) }]]
           when :int32
-            [null_count, [validity, encode_fixed_values(values, length, "l<") { |v| parse_int(v) }]]
+            [null_count, [validity, encode_fixed_values(values, length, "l<") { |v| parse_int(v, INT32_RANGE) }]]
           when :int64
-            [null_count, [validity, encode_fixed_values(values, length, "q<") { |v| parse_int(v) }]]
+            [null_count, [validity, encode_fixed_values(values, length, "q<") { |v| parse_int(v, INT64_RANGE) }]]
           when :uint32
-            [null_count, [validity, encode_fixed_values(values, length, "V") { |v| parse_int(v) }]]
+            [null_count, [validity, encode_fixed_values(values, length, "V") { |v| parse_int(v, UINT32_RANGE) }]]
           when :float32
             [null_count, [validity, encode_fixed_values(values, length, "e") { |v| parse_float(v) }]]
           when :float64
@@ -448,10 +460,12 @@ module SQLQL
           end
         end
 
-        def parse_int(v)
-          return v if v.is_a?(Integer)
+        # Array#pack silently truncates integers that do not fit the format.
+        def parse_int(v, range)
+          int = v.is_a?(Integer) ? v : Integer(v.to_s.strip, 10)
+          raise EncodeError, "integer out of range for column type" unless range.cover?(int)
 
-          Integer(v.to_s.strip, 10)
+          int
         rescue ArgumentError
           raise EncodeError, "invalid integer value: #{v.inspect}"
         end

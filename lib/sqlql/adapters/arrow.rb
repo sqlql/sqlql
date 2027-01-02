@@ -23,12 +23,13 @@ module SQLQL
         IPCEncoder.new(batch_size: batch_size).encode_file(tabular, metadata: metadata)
       end
 
-      def self.decode_stream(bytes)
-        IPCDecoder.new.decode_stream(bytes)
+      # limits: max_rows: / max_cells:, see IPCDecoder.
+      def self.decode_stream(bytes, **limits)
+        IPCDecoder.new(**limits).decode_stream(bytes)
       end
 
-      def self.decode_file(bytes)
-        IPCDecoder.new.decode_file(bytes)
+      def self.decode_file(bytes, **limits)
+        IPCDecoder.new(**limits).decode_file(bytes)
       end
     end
   end

@@ -65,10 +65,31 @@ module SQLQL
       end
 
       # Pure-Ruby Apache Arrow IPC (V5) Stream and File decoder.
+      #
+      # max_rows / max_cells bound the whole input, because the byte size does
+      # not: a Null column declares any length without carrying data. Pass nil
+      # to lift a limit for trusted input.
       class IPCDecoder
         EPOCH_DATE = Temporal::EPOCH
+        DEFAULT_MAX_ROWS = 1_000_000
+        DEFAULT_MAX_CELLS = 10_000_000
+
+        # RecordBatch table slots (Message.fbs)
+        RECORD_BATCH_COMPRESSION_SLOT = 3
+
+        FIXED_WIDTHS = {
+          int16: 2, int32: 4, int64: 8, uint32: 4, float32: 4, float64: 8,
+          date32: 4, time64_us: 8, timestamp_us: 8, decimal128: 16
+        }.freeze
+
+        def initialize(max_rows: DEFAULT_MAX_ROWS, max_cells: DEFAULT_MAX_CELLS)
+          @max_rows = max_rows
+          @max_cells = max_cells
+          reset_totals
+        end
 
         def decode_stream(bytes)
+          reset_totals
           buf = bytes.b
           pos = 0
           schema = nil
@@ -97,6 +118,7 @@ module SQLQL
         end
 
         def decode_file(bytes)
+          reset_totals
           buf = bytes.b
           min_size = IPCEncoder::FILE_HEADER.bytesize + 4 + IPCEncoder::FILE_MAGIC.bytesize
           raise DecodeError, "truncated Arrow IPC file" if buf.bytesize < min_size
@@ -138,6 +160,20 @@ module SQLQL
 
         private
 
+        def reset_totals
+          @total_rows = 0
+          @total_cells = 0
+        end
+
+        def count_batch(row_count, column_count)
+          raise DecodeError, "negative RecordBatch length" if row_count < 0
+
+          @total_rows += row_count
+          @total_cells += row_count * column_count
+          raise DecodeError, "row limit exceeded (max_rows=#{@max_rows})" if !@max_rows.nil? && @total_rows > @max_rows
+          raise DecodeError, "cell limit exceeded (max_cells=#{@max_cells})" if !@max_cells.nil? && @total_cells > @max_cells
+        end
+
         def read_encapsulated_message(buf, pos, expected_meta_len: nil, expected_body_len: nil)
           raise DecodeError, "truncated message header at #{pos}" if pos + 8 > buf.bytesize
 
@@ -162,11 +198,15 @@ module SQLQL
 
           header_type = reader.read_field_uint8(msg_pos, 1, default: 0)
           header_pos = reader.read_field_table(msg_pos, 2)
+          raise DecodeError, "message without header" if header_pos.nil?
+
           body_len = reader.read_field_int64(msg_pos, 3, default: 0)
 
           if expected_body_len && body_len != expected_body_len
             raise DecodeError, "block bodyLength mismatch: expected #{expected_body_len}, got #{body_len}"
           end
+
+          raise DecodeError, "negative message body length" if body_len < 0
 
           body_end = fb_end + body_len
           raise DecodeError, "truncated message body" if body_end > buf.bytesize
@@ -265,15 +305,25 @@ module SQLQL
         end
 
         def parse_record_batch(schema, reader, rb_pos, body)
+          unless reader.field_pos(rb_pos, RECORD_BATCH_COMPRESSION_SLOT).nil?
+            raise DecodeError, "compressed Arrow RecordBatches are not supported"
+          end
+
           row_count = reader.read_field_int64(rb_pos, 0, default: 0)
+          count_batch(row_count, schema.fields.length)
           node_positions = reader.read_vector_structs(rb_pos, 1, struct_size: 16)
           buf_positions = reader.read_vector_structs(rb_pos, 2, struct_size: 16)
+
+          if node_positions.length < schema.fields.length || buf_positions.length < expected_buffer_count(schema)
+            raise DecodeError, "RecordBatch does not match the schema"
+          end
 
           buf_idx = 0
           columns = schema.fields.each_with_index.map do |field, col_idx|
             npos = node_positions[col_idx]
             col_len = reader.read_int64(npos)
             null_count = reader.read_int64(npos + 8)
+            raise DecodeError, "column length differs from RecordBatch length" unless col_len == row_count
 
             if field.type.kind == :null
               next Array.new(col_len, nil)
@@ -281,6 +331,7 @@ module SQLQL
 
             validity_buf = slice_buffer(reader, buf_positions[buf_idx], body)
             buf_idx += 1
+            require_bytes(validity_buf, (col_len + 7) >> 3) unless null_count == 0 || validity_buf.empty?
 
             case field.type.kind
             when :bool
@@ -290,39 +341,39 @@ module SQLQL
             when :int16
               data_buf = slice_buffer(reader, buf_positions[buf_idx], body)
               buf_idx += 1
-              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "s<")
+              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "s<", FIXED_WIDTHS.fetch(field.type.kind))
             when :int32
               data_buf = slice_buffer(reader, buf_positions[buf_idx], body)
               buf_idx += 1
-              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "l<")
+              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "l<", FIXED_WIDTHS.fetch(field.type.kind))
             when :int64
               data_buf = slice_buffer(reader, buf_positions[buf_idx], body)
               buf_idx += 1
-              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "q<")
+              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "q<", FIXED_WIDTHS.fetch(field.type.kind))
             when :uint32
               data_buf = slice_buffer(reader, buf_positions[buf_idx], body)
               buf_idx += 1
-              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "V")
+              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "V", FIXED_WIDTHS.fetch(field.type.kind))
             when :float32
               data_buf = slice_buffer(reader, buf_positions[buf_idx], body)
               buf_idx += 1
-              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "e")
+              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "e", FIXED_WIDTHS.fetch(field.type.kind))
             when :float64
               data_buf = slice_buffer(reader, buf_positions[buf_idx], body)
               buf_idx += 1
-              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "E")
+              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "E", FIXED_WIDTHS.fetch(field.type.kind))
             when :date32
               data_buf = slice_buffer(reader, buf_positions[buf_idx], body)
               buf_idx += 1
-              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "l<").map { |d| d.nil? ? nil : EPOCH_DATE + d }
+              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "l<", FIXED_WIDTHS.fetch(field.type.kind)).map { |d| d.nil? ? nil : EPOCH_DATE + d }
             when :time64_us
               data_buf = slice_buffer(reader, buf_positions[buf_idx], body)
               buf_idx += 1
-              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "q<")
+              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "q<", FIXED_WIDTHS.fetch(field.type.kind))
             when :timestamp_us
               data_buf = slice_buffer(reader, buf_positions[buf_idx], body)
               buf_idx += 1
-              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "q<")
+              decode_fixed_column(validity_buf, null_count, data_buf, col_len, "q<", FIXED_WIDTHS.fetch(field.type.kind))
             when :decimal128
               data_buf = slice_buffer(reader, buf_positions[buf_idx], body)
               buf_idx += 1
@@ -344,8 +395,23 @@ module SQLQL
           off = reader.read_int64(bpos)
           len = reader.read_int64(bpos + 8)
           return "".b if len == 0
+          raise DecodeError, "buffer outside of message body" if off < 0 || len < 0 || off + len > body.bytesize
 
           body.byteslice(off, len)
+        end
+
+        def expected_buffer_count(schema)
+          schema.fields.sum do |field|
+            case field.type.kind
+            when :null then 0
+            when :utf8, :binary then 3
+            else 2
+            end
+          end
+        end
+
+        def require_bytes(buf, size)
+          raise DecodeError, "truncated column buffer" if buf.bytesize < size
         end
 
         def valid_at?(validity_buf, null_count, idx)
@@ -355,6 +421,7 @@ module SQLQL
         end
 
         def decode_bool_column(validity_buf, null_count, data_buf, len)
+          require_bytes(data_buf, (len + 7) >> 3)
           Array.new(len) do |i|
             next nil unless valid_at?(validity_buf, null_count, i)
 
@@ -362,7 +429,8 @@ module SQLQL
           end
         end
 
-        def decode_fixed_column(validity_buf, null_count, data_buf, len, unpack_fmt)
+        def decode_fixed_column(validity_buf, null_count, data_buf, len, unpack_fmt, width)
+          require_bytes(data_buf, len * width)
           raw = data_buf.unpack("#{unpack_fmt}#{len}")
           return raw if null_count == 0 || validity_buf.empty?
 
@@ -370,6 +438,7 @@ module SQLQL
         end
 
         def decode_decimal128_column(validity_buf, null_count, data_buf, len, scale)
+          require_bytes(data_buf, len * FIXED_WIDTHS.fetch(:decimal128))
           Array.new(len) do |i|
             next nil unless valid_at?(validity_buf, null_count, i)
 
@@ -390,12 +459,19 @@ module SQLQL
         end
 
         def decode_variable_column(validity_buf, null_count, offsets_buf, data_buf, len, utf8:)
+          return [] if len == 0
+
+          require_bytes(offsets_buf, (len + 1) * 4)
           offsets = offsets_buf.unpack("l<#{len + 1}")
           Array.new(len) do |i|
             next nil unless valid_at?(validity_buf, null_count, i)
 
             start_off = offsets[i]
             byte_len = offsets[i + 1] - start_off
+            if start_off < 0 || byte_len < 0 || start_off + byte_len > data_buf.bytesize
+              raise DecodeError, "value offsets outside of data buffer"
+            end
+
             slice = data_buf.byteslice(start_off, byte_len)
             utf8 ? slice.force_encoding(Encoding::UTF_8) : slice
           end

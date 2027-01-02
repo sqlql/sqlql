@@ -106,7 +106,7 @@ An unregistered OID yields `Utf8` with `sqlql.pg_type=unknown` and the original 
 
 Dates and timestamps use the proleptic Gregorian calendar, including BC and expanded years. If any batch contains an infinity, a timestamp outside signed 64-bit microseconds after timezone adjustment, or a time of `24:00:00`, the entire affected column uses `Utf8` with `sqlql.pg_type`. This preserves PostgreSQL text and keeps the schema consistent across batches.
 
-JSON-only executors may supply symbol keys. A matching string key takes precedence even when its value is null or false. Bounded decimals accept scientific notation, round ties away from zero at the declared scale, and raise `EncodeError` if the rounded result exceeds the declared precision.
+JSON-only executors may supply symbol keys. A matching string key takes precedence even when its value is null or false. Bounded decimals accept scientific notation, round ties away from zero at the declared scale, and raise `EncodeError` if the rounded result exceeds the declared precision. Integers outside the column type's range and text that cannot be converted to UTF-8 also raise `EncodeError`, which the Rack adapter answers with a sanitized `500`.
 
 Columns with zero nulls omit the physical validity bitmap (`Buffer.length = 0`), per the Arrow IPC specification. Zero-row results emit a `Schema` message (plus empty `recordBatches` in File format) so analytical clients still receive the exact column schema.
 
@@ -136,6 +136,12 @@ table = SQLQL::Adapters::Arrow.decode_stream(response_body)
 table.schema.field_names # => ["id", "price", "utc_ts"]
 table.column("price")    # => ["199.95", "-0.05"]
 table.to_rows            # => [{"id"=>1, ...}, ...]
+```
+
+The decoder is a lightweight reader for what SQLQL writes, not a general Arrow implementation. It raises `Arrow::DecodeError` for compressed RecordBatches, for buffers and offsets that point outside the message, and when the whole input exceeds `max_rows: 1_000_000` or `max_cells: 10_000_000`. The limits exist because input size does not bound the output: a Null column declares any length without carrying data. Raise them per call, or pass `nil` for trusted input:
+
+```ruby
+SQLQL::Adapters::Arrow.decode_stream(response_body, max_rows: 5_000_000, max_cells: nil)
 ```
 
 ## Live Query (`EMIT CHANGES`) Evaluation

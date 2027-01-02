@@ -251,7 +251,7 @@ module SQLQL
 
             str_pos = pos + read_uint32(pos)
             len = read_uint32(str_pos)
-            @bytes.byteslice(str_pos + 4, len).force_encoding(Encoding::UTF_8)
+            fetch(str_pos + 4, len).force_encoding(Encoding::UTF_8)
           end
 
           def read_vector_tables(table_pos, slot)
@@ -260,6 +260,7 @@ module SQLQL
 
             vec_pos = pos + read_uint32(pos)
             count = read_uint32(vec_pos)
+            require_range(vec_pos + 4, count * 4)
             out = Array.new(count)
             i = 0
             while i < count
@@ -277,6 +278,7 @@ module SQLQL
             vec_pos = pos + read_uint32(pos)
             count = read_uint32(vec_pos)
             base = vec_pos + 4
+            require_range(base, count * struct_size)
             out = Array.new(count)
             i = 0
             while i < count
@@ -287,27 +289,40 @@ module SQLQL
           end
 
           def read_uint8(pos)
-            @bytes.getbyte(pos)
+            fetch(pos, 1).getbyte(0)
           end
 
           def read_uint16(pos)
-            @bytes.byteslice(pos, 2).unpack1("v")
+            fetch(pos, 2).unpack1("v")
           end
 
           def read_int16(pos)
-            @bytes.byteslice(pos, 2).unpack1("s<")
+            fetch(pos, 2).unpack1("s<")
           end
 
           def read_uint32(pos)
-            @bytes.byteslice(pos, 4).unpack1("V")
+            fetch(pos, 4).unpack1("V")
           end
 
           def read_int32(pos)
-            @bytes.byteslice(pos, 4).unpack1("l<")
+            fetch(pos, 4).unpack1("l<")
           end
 
           def read_int64(pos)
-            @bytes.byteslice(pos, 8).unpack1("q<")
+            fetch(pos, 8).unpack1("q<")
+          end
+
+          private
+
+          def fetch(pos, size)
+            require_range(pos, size)
+            @bytes.byteslice(pos, size)
+          end
+
+          def require_range(pos, size)
+            return if pos >= 0 && pos + size <= @bytes.bytesize
+
+            raise DecodeError, "FlatBuffer reference outside of buffer"
           end
         end
       end

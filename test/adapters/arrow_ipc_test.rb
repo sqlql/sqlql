@@ -15,6 +15,73 @@ class ArrowIPCTest < Test::Unit::TestCase
     [result.schema.fields.first, result.column("x")]
   end
 
+  def table(type, values)
+    col = SQLQL::Core::TabularColumn.new(name: "x", pg_type: type)
+    SQLQL::Core::TabularResult.new(columns: [col], column_values: [values])
+  end
+
+  # One Int64 column holding 0..7, written by pyarrow 27.0.0 with
+  # IpcWriteOptions(compression="lz4").
+  LZ4_STREAM = [
+    "/////3gAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAEAAAAUAAAAEAAUAAgABgAHAAwAAAAQ",
+    "ABAAAAAAAAECEAAAABwAAAAEAAAAAAAAAAEAAAB4AAAACAAMAAgABwAIAAAAAAAAAUAAAAD/////mAAAABQAAAAAAAAADAAYAAYA",
+    "BQAIAAwADAAAAAADBAAcAAAAQAAAAAAAAAAAAAAADAAcABAABAAIAAwADAAAAEgAAAAcAAAAFAAAAAgAAAAAAAAAAAAAAAQABAAE",
+    "AAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAAAAAAAAAAAAAEAAAAIAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAEIk0Y",
+    "YECCJQAAABMAAQATAQgAEwIIABMDCAATBAgAEwUIABMGCACABwAAAAAAAAAAAAAAAAAAAP////8AAAAA"
+  ].join.unpack1("m0")
+
+  def test_decoder_rejects_compressed_record_batches
+    error = assert_raise(Arrow::DecodeError) { Arrow.decode_stream(LZ4_STREAM) }
+    assert_match(/compressed/, error.message)
+  end
+
+  def test_decoder_enforces_row_and_cell_limits_across_batches
+    bytes = Arrow.encode_stream(table("int4", [1, 2, 3, 4]), batch_size: 2)
+    file = Arrow.encode_file(table("int4", [1, 2, 3, 4]), batch_size: 2)
+
+    assert_raise(Arrow::DecodeError) { Arrow.decode_stream(bytes, max_rows: 3) }
+    assert_raise(Arrow::DecodeError) { Arrow.decode_stream(bytes, max_cells: 3) }
+    assert_raise(Arrow::DecodeError) { Arrow.decode_file(file, max_rows: 3) }
+    assert_equal([1, 2, 3, 4], Arrow.decode_stream(bytes, max_rows: 4, max_cells: 4).column("x"))
+    assert_equal([1, 2, 3, 4], Arrow.decode_file(file, max_rows: nil, max_cells: nil).column("x"))
+
+    # The totals belong to one input, not to the decoder instance
+    decoder = Arrow::IPCDecoder.new(max_rows: 4)
+    2.times { assert_equal(4, decoder.decode_stream(bytes).row_count) }
+  end
+
+  def test_corrupted_input_only_raises_decode_error
+    [table("text", ["abc", nil, "de"]), table("int8", [1, nil, 3]), table("bool", [true, nil])].each do |source|
+      bytes = Arrow.encode_stream(source)
+      bytes.bytesize.times do |i|
+        corrupted = bytes.dup
+        corrupted.setbyte(i, corrupted.getbyte(i) ^ 0xFF)
+        begin
+          Arrow.decode_stream(corrupted)
+        rescue Arrow::DecodeError
+          nil
+        end
+      end
+    end
+  end
+
+  def test_integers_outside_the_column_type_are_refused
+    { "int2" => 2**15, "int4" => 2**40 + 7, "int8" => 2**63, "oid" => -1 }.each do |type, value|
+      assert_raise(Arrow::EncodeError, type) { Arrow.encode_stream(table(type, [value])) }
+    end
+    _, decoded = round_trip_column("int4", [-(2**31), 2**31 - 1])
+    assert_equal([-(2**31), 2**31 - 1], decoded)
+  end
+
+  def test_unrepresentable_values_raise_encode_error
+    sql_ascii = "caf\xE9".b
+    [table("text", [sql_ascii]), table("json", [{ "a" => Float::NAN }])].each do |source|
+      assert_raise(Arrow::EncodeError) { Arrow.encode_stream(source) }
+      error = assert_raise(Arrow::EncodeError) { Arrow.encode_file(source) }
+      assert_not_match(/caf/, error.message)
+    end
+  end
+
   def test_unknown_oid_bypasses_inference_even_for_empty_results
     [[], [nil], [true], [42]].each do |values|
       field, decoded = round_trip_column("unknown", values, oid: 65000)
