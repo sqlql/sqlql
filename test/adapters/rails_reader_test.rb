@@ -301,7 +301,7 @@ class RailsReaderTest < Test::Unit::TestCase
     raw.b.each_byte do |byte|
       parser.feed(byte.chr) { |ev| events << ev }
     end
-    parser.finish { |ev| events << ev }
+    parser.finish
 
     assert_equal 2, events.length
     assert_equal({ event: "snapshot", data: '{"rows":[{"title":"日本語"}]}', id: "1" }, events[0])
@@ -552,6 +552,127 @@ class RailsReaderTest < Test::Unit::TestCase
     assert_equal [[:snapshot, 1], [:snapshot, 2]], events
     assert_equal 2, server.requests.length
     wait_until { @manager.subscription_count == 0 }
+  end
+
+  def test_exceptions_from_the_block_propagate_without_reconnecting
+    server = start_server(sse_max_events: nil)
+    reader = SQLQL::Adapters::Rails::Reader.new(url: server.url, token: "tenant1", verify_utc: false)
+    rel = FakeRelation.new(sql: 'SELECT "posts"."id" FROM "posts"')
+
+    [IOError.new("block"), Errno::ENOENT.new("block"), ArgumentError.new("block")].each do |error|
+      calls = 0
+      raised = assert_raise(error.class) do
+        Timeout.timeout(5) do
+          reader.subscribe(rel, reconnect: true, reconnect_delay: 0.01) do |_rows|
+            calls += 1
+            raise error
+          end
+        end
+      end
+      assert_same error, raised
+      assert_equal 1, calls
+    end
+    assert_equal 3, server.requests.length
+    wait_until { @manager.subscription_count == 0 }
+    assert_equal 0, @manager.subscription_count
+  end
+
+  def test_cancel_while_connecting_stops_before_the_request
+    server = start_server(sse_max_events: nil)
+    cancel = SQLQL::Adapters::Rails::Reader::Cancellation.new
+    # The token is resolved after the initial check and before the connection
+    # is made, when there is nothing to close yet.
+    token = lambda do
+      cancel.cancel!
+      "tenant1"
+    end
+    reader = SQLQL::Adapters::Rails::Reader.new(url: server.url, token: token, verify_utc: false)
+
+    delivered = Timeout.timeout(5) do
+      reader.subscribe(FakeRelation.new(sql: 'SELECT "posts"."id" FROM "posts"'), cancel: cancel, reconnect: true) { |_rows| flunk }
+    end
+    assert_equal 0, delivered
+  end
+
+  def test_cancel_between_connecting_and_sending_does_not_revive_the_connection
+    server = start_server(sse_max_events: nil)
+    # Answers "not cancelled" to the check made right after connecting, and
+    # cancels at that very moment.
+    cancel = Class.new(SQLQL::Adapters::Rails::Reader::Cancellation) do
+      def cancelled?
+        @checks = @checks.to_i + 1
+        return super unless @checks == 2
+
+        cancel!
+        false
+      end
+    end.new
+    reader = SQLQL::Adapters::Rails::Reader.new(url: server.url, token: "tenant1", verify_utc: false)
+
+    delivered = Timeout.timeout(5) do
+      reader.subscribe(FakeRelation.new(sql: 'SELECT "posts"."id" FROM "posts"'), cancel: cancel, reconnect: true) { |_rows| flunk }
+    end
+    assert_equal 0, delivered
+  end
+
+  def test_event_cut_off_by_a_disconnect_is_discarded_and_reconnects
+    server = TCPServer.new("127.0.0.1", 0)
+    complete = "event: snapshot\ndata: {\"rows\":[{\"id\":1}]}\n\n"
+    # Cut inside the JSON, and cut after the data line but before the blank line.
+    bodies = [
+      "#{complete}event: update\ndata: {\"rows\":[{\"i",
+      "#{complete}event: update\ndata: {\"rows\":[{\"id\":2}]}\n",
+      complete
+    ]
+    connections = 0
+    thread = Thread.new do
+      bodies.each do |body|
+        socket = server.accept
+        connections += 1
+        length = 0
+        while (line = socket.gets) && line != "\r\n"
+          length = line[/\d+/].to_i if line.downcase.start_with?("content-length:")
+        end
+        socket.read(length)
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n#{body}")
+        socket.close
+      end
+    end
+    reader = SQLQL::Adapters::Rails::Reader.new(url: "http://127.0.0.1:#{server.addr[1]}/sqlql", verify_utc: false)
+
+    events = []
+    Timeout.timeout(5) do
+      reader.subscribe(FakeRelation.new(sql: 'SELECT "posts"."id" FROM "posts"'), reconnect: true, reconnect_delay: 0.01, max_events: 3) do |rows, event|
+        events << [event.type, rows]
+      end
+    end
+
+    assert_equal [[:snapshot, [{ "id" => 1 }]]] * 3, events
+    assert_equal 3, connections
+  ensure
+    thread&.kill
+    server&.close
+  end
+
+  def test_max_reconnects_bounds_a_server_that_drops_after_every_snapshot
+    server = start_server(drop_after_events: 1, sse_max_events: nil)
+    reader = SQLQL::Adapters::Rails::Reader.new(url: server.url, token: "tenant1", verify_utc: false)
+    rel = FakeRelation.new(sql: 'SELECT "posts"."id" FROM "posts"')
+
+    calls = 0
+    Timeout.timeout(5) do
+      assert_raise(SQLQL::Adapters::Rails::Reader::TransportError) do
+        reader.subscribe(rel, reconnect: true, max_reconnects: 3, reconnect_delay: 0.01) { |_rows| calls += 1 }
+      end
+    end
+    assert_equal 4, calls
+
+    # A stream that stayed up long enough starts the count over.
+    calls = 0
+    Timeout.timeout(5) do
+      reader.subscribe(rel, reconnect: true, max_reconnects: 3, reconnect_delay: 0.01, reconnect_reset_after: 0, max_events: 6) { |_rows| calls += 1 }
+    end
+    assert_equal 6, calls
   end
 
   def test_subscribe_requires_event_stream_content_type

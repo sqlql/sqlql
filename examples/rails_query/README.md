@@ -83,7 +83,8 @@ end
     frames split across arbitrary chunk/UTF-8/CRLF boundaries, cleans up the
     HTTP socket (and server-side `LiveQueryManager` subscription) on `break`,
     `max_events`, or cross-thread `Cancellation#cancel!`, and supports
-    `reconnect: true` (reconnecting for a fresh `snapshot`, since SQLQL emits
+    `reconnect: true` (up to `max_reconnects` in a row with exponential
+    backoff, reconnecting for a fresh `snapshot`, since SQLQL emits
     no replay cursor).
 - **Fixed standalone require defect**: Added the missing
   `require_relative "../../core/principal"` to `lib/sqlql/adapters/rack/app.rb`

@@ -184,17 +184,14 @@ module SQLQL
             end
           end
 
+          # End of stream. An event without its terminating blank line was cut
+          # off in transit and must be discarded, not dispatched (WHATWG HTML,
+          # "Interpreting an event stream").
           def finish
-            return if @buffer.empty?
-
-            line = @buffer.force_encoding(Encoding::UTF_8)
             @buffer = +"".b
-            unless line.valid_encoding?
-              raise ProtocolError, "invalid UTF-8 in SSE stream"
-            end
-
-            process_line(line) { |ev| yield ev }
-            dispatch_event { |ev| yield ev }
+            @event_type = nil
+            @data_lines = []
+            @pending_cr = false
           end
 
           private
@@ -355,6 +352,14 @@ module SQLQL
         # Blocks until the block executes `break`, `max_events` events have been
         # yielded, `cancel.cancel!` is invoked, or the server closes the stream
         # (unless `reconnect: true`, which reconnects for a fresh snapshot).
+        #
+        # Every reconnect delivers a snapshot, so receiving events does not
+        # prove the server is healthy. `max_reconnects` counts reconnects in a
+        # row, doubling `reconnect_delay` up to `max_reconnect_delay`, and only
+        # starts over after a stream stayed up for `reconnect_reset_after` seconds.
+        #
+        # Exceptions raised by the block propagate unchanged and never trigger
+        # a reconnect.
         def subscribe(
           relation,
           token: nil,
@@ -367,6 +372,8 @@ module SQLQL
           reconnect: false,
           max_reconnects: 3,
           reconnect_delay: 0.2,
+          max_reconnect_delay: 30,
+          reconnect_reset_after: 30,
           cancel: nil,
           &block
         )
@@ -385,8 +392,10 @@ module SQLQL
           loop do
             return delivered if cancel&.cancelled?
 
-            received_in_session = 0
             stopped = false
+            block_error = nil
+            failure = nil
+            started_at = monotonic_now
 
             begin
               stopped = stream_once(
@@ -400,14 +409,19 @@ module SQLQL
                 request_id: request_id,
                 cancel: cancel
               ) do |rows, event|
-                received_in_session += 1
                 delivered += 1
-                consecutive_reconnects = 0
 
-                if block.arity == 2
-                  yield(rows, event)
-                else
-                  yield(rows)
+                # Leave the stream before re-raising, so that an IOError from
+                # the block is not mistaken for a transport error.
+                begin
+                  if block.arity == 2
+                    yield(rows, event)
+                  else
+                    yield(rows)
+                  end
+                rescue StandardError => e
+                  block_error = e
+                  throw(:sqlql_stop_stream, true)
                 end
 
                 if !max_events.nil? && delivered >= max_events
@@ -415,23 +429,27 @@ module SQLQL
                 end
               end
             rescue TransportError => e
-              return delivered if cancel&.cancelled?
-              raise e unless reconnect && consecutive_reconnects < max_reconnects
-
-              consecutive_reconnects += 1
-              sleep_with_cancel(reconnect_delay, cancel)
-              next
+              failure = e
             end
 
+            raise block_error unless block_error.nil?
             return delivered if stopped || cancel&.cancelled?
-            return delivered unless reconnect
 
-            if consecutive_reconnects >= max_reconnects
-              raise TransportError, "SSE stream closed after #{consecutive_reconnects} reconnect attempt(s)"
+            unless reconnect
+              raise failure unless failure.nil?
+
+              return delivered
             end
 
+            consecutive_reconnects = 0 if monotonic_now - started_at >= reconnect_reset_after
+            if consecutive_reconnects >= max_reconnects
+              raise failure || TransportError.new("SSE stream closed after #{consecutive_reconnects} reconnect attempt(s)")
+            end
+
+            delay = reconnect_delay.to_f * (2**consecutive_reconnects)
+            delay = max_reconnect_delay if delay > max_reconnect_delay
             consecutive_reconnects += 1
-            sleep_with_cancel(reconnect_delay, cancel)
+            sleep_with_cancel(delay, cancel)
           end
         end
 
@@ -815,9 +833,7 @@ module SQLQL
                     dispatch_sse_event(raw_event, model: model, instantiate: instantiate, request_id: resp_request_id, &on_event)
                   end
                 end
-                parser.finish do |raw_event|
-                  dispatch_sse_event(raw_event, model: model, instantiate: instantiate, request_id: resp_request_id, &on_event)
-                end
+                parser.finish
               end
             end
             false
@@ -900,30 +916,34 @@ module SQLQL
           http.open_timeout = @open_timeout
           http.read_timeout = read_timeout
 
-          close_mutex = Mutex.new
-          closed = false
-          closer = lambda do
-            do_close = close_mutex.synchronize do
-              next false if closed
-
-              closed = true
-              true
-            end
-            force_close_http(http) if do_close
-          end
-
           http.start
-          cancel&.register_closer(&closer)
+          cancel&.register_closer { shutdown_http(http) }
+          # cancel! may have run while connecting, before there was a closer.
+          throw(:sqlql_stop_stream, true) if cancel&.cancelled?
 
           yield http
         ensure
           cancel&.clear_closer
-          closer&.call
+          force_close_http(http) unless http.nil?
+        end
+
+        # Called from the cancelling thread. Shuts the connection down without
+        # closing it: Net::HTTP silently reconnects when it finds its socket
+        # closed or the session finished, which would revive a cancelled stream.
+        def shutdown_http(http)
+          io = http_io(http)
+          io.to_io.shutdown unless io.nil? || io.closed?
+        rescue IOError, SystemCallError
+          nil
+        end
+
+        def http_io(http)
+          sock = http.instance_variable_get(:@socket)
+          sock.respond_to?(:io) ? sock.io : sock
         end
 
         def force_close_http(http)
-          sock = http.instance_variable_get(:@socket)
-          io = sock.respond_to?(:io) ? sock.io : sock
+          io = http_io(http)
           io.close if io && io.respond_to?(:close) && !io.closed?
         rescue IOError, SystemCallError
           nil
@@ -1003,11 +1023,15 @@ module SQLQL
           end
         end
 
+        def monotonic_now
+          Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        end
+
         def sleep_with_cancel(seconds, cancel)
           return if seconds.nil? || seconds <= 0
 
-          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
-          while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          deadline = monotonic_now + seconds
+          while monotonic_now < deadline
             return if cancel&.cancelled?
 
             sleep(0.01)
