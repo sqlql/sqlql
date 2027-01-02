@@ -15,10 +15,22 @@ module SQLQL
       # Endpoints:
       #   QUERY or POST <path>        - Execute a SQLQL Query
       #   POST <path>/commands/<name> - Execute a registered SQLQL Command
+      #
+      # HTTP Message Signatures (RFC 9421) are opt-in, see
+      # docs/http-message-signatures.md:
+      #   signature_verifier:     an HTTPSignature::Verifier for request signatures
+      #   signature_required_for: :commands (default), :all or :none. A signature
+      #                           that is presented but invalid is always rejected.
+      #   response_signer:        an HTTPSignature::Signer for JSON responses
       class App
         CONTENT_TYPE_JSON = "application/json; charset=utf-8"
         QUERY_METHODS = %w[QUERY POST].freeze
         QUERY_MEDIA_TYPES = %w[application/sql application/json text/plain].freeze
+        SIGNATURE_REQUIREMENTS = %i[commands all none].freeze
+        # Rack env key holding the HTTPSignature::Verification of a verified
+        # request, so a two-argument authenticator can bind the principal to
+        # the signing key.
+        SIGNATURE_ENV_KEY = "sqlql.http_signature"
 
         def initialize(
           engine:,
@@ -32,9 +44,16 @@ module SQLQL
           live_query_manager: nil,
           sse_max_events: nil,
           executor: nil,
+          signature_verifier: nil,
+          signature_required_for: :commands,
+          response_signer: nil,
           arrow: false,
           arrow_batch_size: Arrow::IPCEncoder::DEFAULT_BATCH_SIZE
         )
+          unless SIGNATURE_REQUIREMENTS.include?(signature_required_for)
+            raise ArgumentError, "signature_required_for must be one of #{SIGNATURE_REQUIREMENTS.inspect}"
+          end
+
           @engine = engine
           @path = normalize_path(path)
           @commands_prefix = @path == "/" ? "/commands/" : "#{@path}/commands/"
@@ -49,10 +68,19 @@ module SQLQL
           @executor = executor
           @arrow = arrow
           @arrow_batch_size = arrow_batch_size
+          @signature_verifier = signature_verifier
+          @signature_required_for = signature_required_for
+          @response_signer = response_signer
         end
 
         def call(env)
           request_id = extract_request_id(env)
+          sign_response(route(env, request_id))
+        end
+
+        private
+
+        def route(env, request_id)
           req_path = normalize_path(env["PATH_INFO"].to_s)
           method = env["REQUEST_METHOD"].to_s.upcase
 
@@ -76,9 +104,9 @@ module SQLQL
           end
         end
 
-        private
-
         def handle_query(env, request_id, method)
+          return signature_error(request_id) unless signature_acceptable?(env, :queries)
+
           auth = authenticate(env)
           return json_error(401, "unauthorized", request_id) if auth.nil?
 
@@ -181,6 +209,8 @@ module SQLQL
         end
 
         def handle_command(env, command_name, request_id)
+          return signature_error(request_id) unless signature_acceptable?(env, :commands)
+
           auth = authenticate(env)
           return json_error(401, "unauthorized", request_id) if auth.nil?
 
@@ -214,6 +244,34 @@ module SQLQL
           else
             json_error(response.status, response.error, request_id)
           end
+        end
+
+        # Runs before authentication so the verified signature is available to
+        # the authenticator. The failure reason stays server-side: the client
+        # only learns that the signature was not accepted.
+        def signature_acceptable?(env, kind)
+          return true if @signature_verifier.nil?
+
+          presented = !env["HTTP_SIGNATURE"].nil? || !env["HTTP_SIGNATURE_INPUT"].nil?
+          required = @signature_required_for == :all || (@signature_required_for == :commands && kind == :commands)
+          return true unless presented || required
+
+          verification = @signature_verifier.verify_request(env)
+          env[SIGNATURE_ENV_KEY] = verification if verification.ok?
+          verification.ok?
+        end
+
+        def signature_error(request_id)
+          json_error(401, "invalid or missing HTTP message signature", request_id)
+        end
+
+        # Streaming (SSE) bodies are not known up front and stay unsigned.
+        def sign_response(response)
+          status, headers, body = response
+          return response if @response_signer.nil? || !body.is_a?(Array)
+
+          added = @response_signer.sign_response(status: status, headers: headers, body: body.join)
+          [status, headers.merge(added), body]
         end
 
         def authenticate(env)
