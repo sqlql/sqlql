@@ -31,7 +31,7 @@ app = SQLQL::Adapters::Rack::App.new(
 )
 ```
 
-- `:commands` — Commands must be signed; Queries may be.
+- `:commands` — Commands must be signed; Queries may be. The opt-in JSON-RPC endpoint (`<path>/rpc`) counts as a Command.
 - `:all` — every request must be signed.
 - `:none` — nothing is required, but a signature that *is* presented is still verified.
 

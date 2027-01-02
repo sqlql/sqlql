@@ -100,6 +100,48 @@ class RackAppJSONRPCTest < Test::Unit::TestCase
     assert_empty(@executor.executed_sqls)
   end
 
+  def rename_call(id_literal)
+    %({"jsonrpc":"2.0","id":#{id_literal},"method":"sqlql.command","params":{"name":"rename_user","args":{"user_id":7}}})
+  end
+
+  def test_id_that_cannot_be_echoed_is_refused_without_hiding_other_results
+    res = post_rpc(build_app, "[#{rename_call('1')},#{rename_call('1e400')}]")
+
+    assert_equal(200, res.status)
+    first, second = JSON.parse(res.body)
+    assert_equal({ "result" => { "renamed_id" => 7 } }, first["result"])
+    assert_equal([nil, -32600], [second["id"], second["error"]["code"]])
+    assert_equal(1, @audit_logger.events.length, "the refused call must not run")
+  end
+
+  def test_lone_surrogate_id_never_runs_the_command
+    # Depending on its version, the json gem refuses this or yields invalid UTF-8.
+    res = post_rpc(build_app, rename_call('"\\ud800"'))
+
+    assert_equal(200, res.status)
+    assert_include([-32700, -32600], JSON.parse(res.body)["error"]["code"])
+    assert_empty(@audit_logger.events)
+  end
+
+  def test_body_that_is_not_utf8_is_a_parse_error
+    res = post_rpc(build_app, rename_call("\"\xFF\""))
+
+    assert_equal(200, res.status)
+    assert_equal(-32700, JSON.parse(res.body)["error"]["code"])
+    assert_empty(@audit_logger.events)
+  end
+
+  def test_unrepresentable_result_does_not_hide_other_results
+    app = build_app
+    rows = @executor.instance_variable_get(:@rows)
+    rows[0] = { "id" => Float::NAN, "name" => "Alice" }
+    res = post_rpc(app, "[#{rename_call('1')},#{JSON.generate(query_call(id: 2))}]")
+
+    first, second = JSON.parse(res.body)
+    assert_equal({ "result" => { "renamed_id" => 7 } }, first["result"])
+    assert_equal([2, -32603], [second["id"], second["error"]["code"]])
+  end
+
   def test_query_call_over_http
     res = post_rpc(build_app, query_call, "HTTP_X_SQLQL_WHY" => "ticket 42")
 

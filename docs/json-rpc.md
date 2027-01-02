@@ -82,7 +82,7 @@ Authentication, origin and media type are HTTP concerns and answer with an HTTP 
 |---|---|
 | Not `POST` | `405` |
 | Origin not allowed | `403` |
-| Authentication fails | `401` |
+| Authentication fails, or the HTTP message signature is missing or invalid | `401` |
 | `Content-Type` is not `application/json` | `415` |
 | Only notifications in the body | `204`, empty body |
 | Anything else, RPC errors included | `200` |
@@ -97,7 +97,9 @@ One HTTP request is authenticated once, so every call of a batch runs as the sam
 - **`max_response_bytes` applies per call.** A batch response can reach `max_batch_size` times that limit.
 - **Per-call `why` wins over the header.** On the REST endpoint the header wins over the body. In a batch the specific value has to win, otherwise calls could not carry different reasons.
 - **Live queries are refused** with `-32000` and `status: 501`. JSON-RPC over a single HTTP response has no place for a stream. `EMIT CHANGES` stays on the SSE endpoint.
-- **An unexpected exception in one call** becomes `-32603` for that call only. The detail goes to `rack.errors`, never to the client. Without this, a crash late in a batch would hide the results of Commands that already committed.
+- **`/rpc` counts as a Command endpoint for [HTTP Message Signatures](http-message-signatures.md).** Whether a batch contains a Command is not known before the body is parsed, so with `signature_required_for: :commands` (the default once a `signature_verifier:` is set) every `/rpc` request must be signed, even one that only holds queries.
+- **An `id` that cannot be echoed is refused before the call runs.** `1e400` (parsed as `Infinity`) and strings that are not valid Unicode get `-32600`. A body that is not valid UTF-8 gets `-32700`.
+- **An unexpected exception in one call** becomes `-32603` for that call only. The same goes for a result that JSON cannot represent. The detail goes to `rack.errors`, never to the client. Without this, a crash late in a batch would hide the results of Commands that already committed.
 
 ## Why JSON-RPC first
 
@@ -149,5 +151,4 @@ bundle exec rake TESTOPTS=-v
 2. **Atomic batches.** Should a batch of Commands be able to run in one transaction? It changes what the confirmation and audit steps mean.
 3. **Notifications.** Keep dropping them, or execute Commands that need no confirmation as fire-and-forget?
 4. **Error codes.** Is the status-derived table the public contract, or should SQLQL define named codes independent of HTTP?
-5. **HTTP Message Signatures (#12).** `signature_required_for: :commands` cannot tell from the outside whether a batch contains a Command. The simple rule is to treat `/rpc` as a Command endpoint.
-6. **Next binding.** Connect with generated `.proto`, or JSON-RPC notifications over WebSocket, for Live Query?
+5. **Next binding.** Connect with generated `.proto`, or JSON-RPC notifications over WebSocket, for Live Query?

@@ -60,8 +60,11 @@ module SQLQL
         # keep their answers. on_internal_error.(exception, request_id) is the
         # transport's chance to log it; the client never sees the detail.
         def handle(raw_body, auth:, request_id:, default_why: nil, on_internal_error: nil)
+          body = raw_body.dup.force_encoding(Encoding::UTF_8)
+          return error_response(nil, PARSE_ERROR, "Parse error") unless body.valid_encoding?
+
           message = begin
-            JSON.parse(raw_body)
+            JSON.parse(body)
           rescue JSON::ParserError
             return error_response(nil, PARSE_ERROR, "Parse error")
           end
@@ -71,7 +74,25 @@ module SQLQL
           handle_message(message, auth, request_id, default_why, on_internal_error)
         end
 
+        # Serializes what #handle returned. Calls in a batch may already have
+        # committed, so one response JSON cannot represent must not take the
+        # others down with it: only that call becomes an "Internal error".
+        def serialize(response)
+          JSON.generate(response)
+        rescue JSON::GeneratorError
+          return serialize_or_internal_error(response) unless response.is_a?(Array)
+
+          "[#{response.map { |entry| serialize_or_internal_error(entry) }.join(',')}]"
+        end
+
         private
+
+        def serialize_or_internal_error(entry)
+          JSON.generate(entry)
+        rescue JSON::GeneratorError
+          # The id is safe to echo: #valid_id? only accepts representable ones.
+          JSON.generate(error_response(entry["id"], INTERNAL_ERROR, "Internal error", { "status" => 500 }))
+        end
 
         def handle_batch(messages, auth, request_id, default_why, on_internal_error)
           if messages.empty?
@@ -208,8 +229,16 @@ module SQLQL
           "#{name} must be a string"
         end
 
+        # The id is echoed in the response, so one that JSON cannot represent
+        # (1e400 parses as Infinity, "\ud800" as invalid UTF-8) is refused
+        # before the call runs.
         def valid_id?(id)
-          id.nil? || id.is_a?(String) || id.is_a?(Integer) || id.is_a?(Float)
+          case id
+          when nil, Integer then true
+          when String then id.valid_encoding?
+          when Float then id.finite?
+          else false
+          end
         end
 
         def non_empty_string(value)

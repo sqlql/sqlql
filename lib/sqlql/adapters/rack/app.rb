@@ -15,7 +15,8 @@ module SQLQL
       #   QUERY or POST <path>        - Execute a SQLQL Query
       #   POST <path>/commands/<name> - Execute a registered SQLQL Command
       #   POST <path>/rpc             - JSON-RPC 2.0 (opt-in with json_rpc: true,
-      #                                 see docs/json-rpc.md)
+      #                                 see docs/json-rpc.md). Signature
+      #                                 requirements treat it as a Command.
       #
       # HTTP Message Signatures (RFC 9421) are opt-in, see
       # docs/http-message-signatures.md:
@@ -200,7 +201,12 @@ module SQLQL
         # Authentication and media type are HTTP concerns and answer with an
         # HTTP status. Once the envelope is handed to the handler, every
         # outcome, errors included, is a JSON-RPC response with HTTP 200.
+        #
+        # A batch may contain Commands and cannot be classified before it is
+        # parsed, so for signatures the whole endpoint counts as a Command.
         def handle_json_rpc(env, request_id)
+          return signature_error(request_id) unless signature_acceptable?(env, :commands)
+
           auth = authenticate(env)
           return json_error(401, "unauthorized", request_id) if auth.nil?
 
@@ -221,7 +227,7 @@ module SQLQL
           )
           return [204, { "x-request-id" => request_id }, []] if response.nil?
 
-          [200, base_headers(request_id), [JSON.generate(response)]]
+          [200, base_headers(request_id), [@json_rpc_handler.serialize(response)]]
         end
 
         # Runs before authentication so the verified signature is available to
