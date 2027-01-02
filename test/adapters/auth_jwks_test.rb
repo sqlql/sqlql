@@ -164,6 +164,72 @@ class AuthJwksTest < Test::Unit::TestCase
     assert_equal(3, fetches)
   end
 
+  def test_jwks_store_keeps_last_good_keys_through_an_outage_until_max_stale
+    now = 1_700_000_000
+    key = JWK::Key.generate("EdDSA", kid: "k1")
+    good = JSON.generate({ "keys" => [key.to_public_jwk] })
+    failures = {
+      "connection failure" => -> { raise Errno::ECONNREFUSED },
+      "malformed response" => -> { raise Net::HTTPBadResponse, "wrong status line" },
+      "200 without keys" => -> { '{"error":"temporarily_unavailable"}' }
+    }
+
+    failures.each do |name, failure|
+      now = 1_700_000_000
+      respond = -> { good }
+      fetches = 0
+      store = JWKSStore.new(
+        jwks_uri: "https://idp.example.com/jwks.json",
+        http_getter: lambda do |_url|
+          fetches += 1
+          respond.call
+        end,
+        ttl_seconds: 300,
+        min_refresh_interval_seconds: 30,
+        max_stale_seconds: 600,
+        clock: -> { now }
+      )
+      assert_not_nil(store.find_key(kid: "k1"), name)
+
+      # An unknown kid forces a refresh within the TTL; its failure is harmless.
+      respond = failure
+      now += 60
+      assert_nil(store.find_key(kid: "unknown"), name)
+      assert_not_nil(store.find_key(kid: "k1"), name)
+      assert_equal(2, fetches, name)
+
+      # TTL expired: the last good keys still work, and retries are spaced out.
+      now += 241
+      assert_not_nil(store.find_key(kid: "k1"), name)
+      assert_equal(1, store.find_keys(kid: nil).length, name)
+      assert_equal(3, fetches, name)
+
+      # Recovery is picked up at the next retry.
+      respond = -> { good }
+      now += 30
+      assert_not_nil(store.find_key(kid: "k1"), name)
+      assert_equal(4, fetches, name)
+
+      # Past TTL + max_stale_seconds the store fails closed.
+      respond = failure
+      now += 900
+      assert_nil(store.find_key(kid: "k1"), name)
+    end
+  end
+
+  def test_jwks_store_retries_soon_when_it_never_had_keys
+    now = 1_700_000_000
+    key = JWK::Key.generate("EdDSA", kid: "k1")
+    document = nil
+    store = JWKSStore.new(jwks_provider: -> { document }, clock: -> { now })
+    assert_nil(store.find_key(kid: "k1"))
+
+    document = { "keys" => [key.to_public_jwk] }
+    assert_nil(store.find_key(kid: "k1"))
+    now += JWKSStore::EMPTY_RETRY_SECONDS
+    assert_not_nil(store.find_key(kid: "k1"))
+  end
+
   def test_jwks_store_rejects_oversized_response
     oversized = "a" * (JWKSStore::MAX_RESPONSE_BYTES + 1)
     store = JWKSStore.new(

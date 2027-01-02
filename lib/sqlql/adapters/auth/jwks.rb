@@ -5,6 +5,7 @@ require "net/http"
 require "openssl"
 require "securerandom"
 require "uri"
+require "zlib"
 
 module SQLQL
   module Adapters
@@ -287,6 +288,8 @@ module SQLQL
       # Designed to be shared across OIDC verification (#8) and HTTP Message Signatures (#12).
       class JWKSStore
         MAX_RESPONSE_BYTES = 1_048_576 # 1 MiB
+        # How soon to retry when there are no usable keys at all.
+        EMPTY_RETRY_SECONDS = 5
 
         attr_reader :issuer
 
@@ -298,6 +301,7 @@ module SQLQL
           discover: false,
           ttl_seconds: 300,
           min_refresh_interval_seconds: 30,
+          max_stale_seconds: 3600,
           allow_insecure_http: false,
           http_getter: nil,
           open_timeout: 5,
@@ -311,6 +315,7 @@ module SQLQL
           @discover = discover
           @ttl_seconds = ttl_seconds
           @min_refresh_interval_seconds = min_refresh_interval_seconds
+          @max_stale_seconds = max_stale_seconds
           @allow_insecure_http = allow_insecure_http
           @http_getter = http_getter
           @open_timeout = open_timeout
@@ -377,24 +382,42 @@ module SQLQL
           (@clock.call - last_attempt) >= @min_refresh_interval_seconds
         end
 
+        # A failed refresh keeps the last good keys for up to max_stale_seconds
+        # past their TTL (stale-if-error), so a brief IdP outage does not stop
+        # authentication. @cached_at only moves on success.
         def load_keys_locked(force_refresh:)
           now = @clock.call
-          expired = @cached_at.nil? || (now - @cached_at) >= @ttl_seconds
-          needs_refresh = @cached_keys.nil? || (dynamic? && (force_refresh || expired))
+          expired = @cached_at.nil? || (dynamic? && (now - @cached_at) >= @ttl_seconds)
 
-          if needs_refresh
+          if force_refresh || (expired && retry_due?(now))
             @last_refresh_attempt_at = now
             raw_jwks = fetch_jwks_locked
-            if !raw_jwks.nil?
+            if jwks_document?(raw_jwks)
               @cached_keys = parse_jwks(raw_jwks)
-              @cached_at = now
-            elsif @cached_keys.nil? || expired
-              @cached_keys = []
               @cached_at = now
             end
           end
 
-          @cached_keys
+          @cached_keys = nil if !@cached_at.nil? && too_stale?(now)
+          @cached_keys || []
+        end
+
+        def too_stale?(now)
+          dynamic? && (now - @cached_at) >= (@ttl_seconds + @max_stale_seconds)
+        end
+
+        def retry_due?(now)
+          return true if @last_refresh_attempt_at.nil? || @last_refresh_attempt_at == @cached_at
+
+          interval = @min_refresh_interval_seconds
+          no_keys = @cached_keys.nil? || too_stale?(now)
+          interval = EMPTY_RETRY_SECONDS if no_keys && interval > EMPTY_RETRY_SECONDS
+          (now - @last_refresh_attempt_at) >= interval
+        end
+
+        # An error document served with 200 is a failed fetch, not "no keys".
+        def jwks_document?(raw)
+          raw.is_a?(Hash) && raw["keys"].is_a?(Array)
         end
 
         def select_keys(keys, kid:, alg:)
@@ -459,7 +482,8 @@ module SQLQL
           parsed = JSON.parse(body)
           parsed.is_a?(Hash) ? parsed : nil
         rescue JSON::ParserError, URI::InvalidURIError, SocketError, IOError,
-               SystemCallError, Net::OpenTimeout, Net::ReadTimeout, OpenSSL::SSL::SSLError
+               SystemCallError, Timeout::Error, OpenSSL::SSL::SSLError, Zlib::Error,
+               Net::ProtocolError, Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError
           nil
         end
 
@@ -490,8 +514,6 @@ module SQLQL
         end
 
         def parse_jwks(jwks_hash)
-          return [] unless jwks_hash.is_a?(Hash) && jwks_hash["keys"].is_a?(Array)
-
           parsed = []
           jwks_hash["keys"].each do |jwk|
             key = JWK::Key.from_jwk(jwk)

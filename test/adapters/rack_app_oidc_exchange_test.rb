@@ -78,6 +78,45 @@ class RackAppOidcExchangeTest < Test::Unit::TestCase
     assert_equal(404, mock.get("/sqlql/.well-known/openid-configuration").status)
   end
 
+  def test_discovery_metadata_reflects_client_authentication_and_missing_endpoint
+    engine, = build_schema_and_engine
+    issuer = Auth::TokenIssuer.new(issuer: "https://api.example.com/sqlql", signing_key: JWK::Key.generate("EdDSA", kid: "k1"))
+    metadata = lambda do |exchanger|
+      app = SQLQL::Adapters::Rack::App.new(engine: engine, token_issuer: issuer, token_exchanger: exchanger)
+      JSON.parse(Rack::MockRequest.new(app).get("/sqlql/.well-known/openid-configuration").body)
+    end
+    exchanger = lambda do |**options|
+      Auth::TokenExchanger.new(subject_verifier: issuer, token_issuer: issuer, client_authenticator: ->(_env) { true }, **options)
+    end
+
+    assert_false(metadata.call(exchanger.call).key?("token_endpoint_auth_methods_supported"))
+    named = metadata.call(exchanger.call(client_auth_methods: ["client_secret_basic"]))
+    assert_equal(["client_secret_basic"], named["token_endpoint_auth_methods_supported"])
+
+    issuer_only = metadata.call(nil)
+    assert_equal([], issuer_only["grant_types_supported"])
+    assert_false(issuer_only.key?("token_endpoint"))
+  end
+
+  def test_token_endpoint_requires_a_signature_only_when_everything_must_be_signed
+    engine, = build_schema_and_engine
+    issuer = Auth::TokenIssuer.new(issuer: "https://api.example.com/sqlql", signing_key: JWK::Key.generate("EdDSA", kid: "k1"))
+    exchanger = Auth::TokenExchanger.new(subject_verifier: issuer, token_issuer: issuer)
+    rejecting = Object.new
+    rejecting.define_singleton_method(:verify_request) { |_env| Struct.new(:ok?).new(false) }
+    status = lambda do |required_for, headers = {}|
+      app = SQLQL::Adapters::Rack::App.new(
+        engine: engine, token_exchanger: exchanger, signature_verifier: rejecting, signature_required_for: required_for
+      )
+      form = { "CONTENT_TYPE" => "application/x-www-form-urlencoded", input: "grant_type=x" }
+      Rack::MockRequest.new(app).post("/sqlql/oauth/token", form.merge(headers)).status
+    end
+
+    assert_equal(400, status.call(:commands))
+    assert_equal(401, status.call(:all))
+    assert_equal(401, status.call(:commands, { "HTTP_SIGNATURE" => "sig1=:AA==:" }))
+  end
+
   def test_rack_app_discovery_jwks_token_exchange_and_query_end_to_end
     now = 1_700_000_000
     idp_key = JWK::Key.generate("ES256", kid: "idp-k1")
@@ -148,6 +187,9 @@ class RackAppOidcExchangeTest < Test::Unit::TestCase
     assert_equal("https://api.example.com/sqlql/.well-known/jwks.json", disc["jwks_uri"])
     assert_equal("https://api.example.com/sqlql/oauth/token", disc["token_endpoint"])
     assert_equal([Auth::TokenExchanger::GRANT_TYPE], disc["grant_types_supported"])
+    assert_equal(["none"], disc["token_endpoint_auth_methods_supported"])
+    assert_equal([], disc["response_types_supported"])
+    assert_equal(["public"], disc["subject_types_supported"])
 
     jwks_res = mock.get("/sqlql/.well-known/jwks.json")
     assert_equal(200, jwks_res.status)

@@ -260,17 +260,26 @@ module SQLQL
           { "keys" => all_public_keys.map(&:to_public_jwk) }
         end
 
-        def openid_configuration(token_endpoint: nil, jwks_uri: nil)
+        # There is no authorization endpoint and no ID token is issued; the
+        # empty/default lists are there because RFC 8414 and OIDC Discovery
+        # require the fields. token_endpoint_auth_methods: nil omits the field.
+        def openid_configuration(token_endpoint: nil, jwks_uri: nil, token_endpoint_auth_methods: ["none"])
           base = @issuer.chomp("/")
           algs = all_public_keys.map(&:effective_alg).uniq
           config = {
             "issuer" => @issuer,
             "jwks_uri" => jwks_uri || "#{base}/.well-known/jwks.json",
-            "grant_types_supported" => [GRANT_TYPE_TOKEN_EXCHANGE],
+            "response_types_supported" => [],
+            "subject_types_supported" => ["public"],
             "id_token_signing_alg_values_supported" => algs,
-            "token_endpoint_auth_methods_supported" => ["none"]
+            "grant_types_supported" => token_endpoint.nil? ? [] : [GRANT_TYPE_TOKEN_EXCHANGE]
           }
-          config["token_endpoint"] = token_endpoint unless token_endpoint.nil?
+          unless token_endpoint.nil?
+            config["token_endpoint"] = token_endpoint
+            unless token_endpoint_auth_methods.nil?
+              config["token_endpoint_auth_methods_supported"] = token_endpoint_auth_methods
+            end
+          end
           config
         end
 

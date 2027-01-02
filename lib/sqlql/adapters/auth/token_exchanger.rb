@@ -65,6 +65,7 @@ module SQLQL
           token_issuer:,
           actor_verifier: nil,
           client_authenticator: nil,
+          client_auth_methods: nil,
           allowed_audiences: nil,
           allowed_scopes: nil,
           allow_delegation: false,
@@ -80,7 +81,9 @@ module SQLQL
           @token_issuer = token_issuer
           @actor_verifier = actor_verifier
           @client_authenticator = client_authenticator
-          @allowed_audiences = allowed_audiences.nil? ? nil : Array(allowed_audiences).map(&:to_s)
+          @client_auth_methods = client_auth_methods
+          # Only the issuer's own audience unless others are listed explicitly.
+          @allowed_audiences = (allowed_audiences.nil? ? [token_issuer.audience] : Array(allowed_audiences)).map(&:to_s)
           @allowed_scopes = allowed_scopes.nil? ? nil : Array(allowed_scopes).map(&:to_s)
           @allow_delegation = allow_delegation
           @allowed_actor_roles = allowed_actor_roles.nil? ? nil : Array(allowed_actor_roles).map(&:to_s)
@@ -92,6 +95,17 @@ module SQLQL
           @clock = clock || (@token_issuer.respond_to?(:clock) ? @token_issuer.clock : -> { Time.now.to_i })
         end
 
+        # For `token_endpoint_auth_methods_supported` in discovery metadata. A
+        # custom client_authenticator has no name SQLQL could know, so nil
+        # (omit the field) unless client_auth_methods: says what it accepts.
+        def client_auth_methods
+          return @client_auth_methods unless @client_auth_methods.nil?
+
+          @client_authenticator.nil? ? ["none"] : nil
+        end
+
+        # Errors follow RFC 8693 Section 2.2.2: a subject_token or actor_token
+        # that is invalid, or unacceptable based on policy, is `invalid_request`.
         def exchange(params, env: nil)
           unless params.is_a?(Hash)
             return fail_exchange(400, "invalid_request", "request parameters must be a key-value map")
@@ -100,7 +114,7 @@ module SQLQL
           if !@client_authenticator.nil?
             client_ok = authenticate_client(params, env)
             unless client_ok
-              return fail_exchange(401, "unauthorized_client", "client authentication failed")
+              return fail_exchange(401, "invalid_client", "client authentication failed")
             end
           end
 
@@ -149,19 +163,19 @@ module SQLQL
 
           subject_principal, existing_act, subject_meta = verify_subject(subject_token, env)
           if subject_principal.nil?
-            return fail_exchange(400, "invalid_grant", "subject_token is invalid or expired")
+            return fail_exchange(400, "invalid_request", "subject_token is invalid or expired")
           end
 
           now = @clock.call.to_i
           subject_exp = extract_expires_at(subject_meta)
           if !subject_exp.nil? && subject_exp <= now
-            return fail_exchange(400, "invalid_grant", "subject_token is invalid or expired",
+            return fail_exchange(400, "invalid_request", "subject_token is invalid or expired",
                                  subject: subject_principal.actor)
           end
 
           scope_status, effective_scope, scope_error_desc = resolve_effective_scope(requested_scopes, subject_meta)
-          if scope_status == :invalid_grant
-            return fail_exchange(400, "invalid_grant", scope_error_desc, subject: subject_principal.actor)
+          if scope_status == :invalid_subject
+            return fail_exchange(400, "invalid_request", scope_error_desc, subject: subject_principal.actor)
           elsif scope_status == :invalid_scope
             return fail_exchange(400, "invalid_scope", scope_error_desc, subject: subject_principal.actor)
           end
@@ -173,29 +187,29 @@ module SQLQL
 
           if !actor_token.nil?
             if !@allow_delegation && @delegation_policy.nil?
-              return fail_exchange(403, "access_denied", "delegated token exchange is not enabled",
+              return fail_exchange(400, "invalid_request", "delegated token exchange is not enabled",
                                    subject: subject_principal.actor)
             end
 
             actor_principal, actor_meta = verify_actor(actor_token, env)
             if actor_principal.nil?
-              return fail_exchange(400, "invalid_grant", "actor_token is invalid or expired",
+              return fail_exchange(400, "invalid_request", "actor_token is invalid or expired",
                                    subject: subject_principal.actor)
             end
 
             actor_exp = extract_expires_at(actor_meta)
             if !actor_exp.nil? && actor_exp <= now
-              return fail_exchange(400, "invalid_grant", "actor_token is invalid or expired",
+              return fail_exchange(400, "invalid_request", "actor_token is invalid or expired",
                                    subject: subject_principal.actor, actor: actor_principal.actor)
             end
 
             if delegation_depth(existing_act) >= @max_delegation_depth
-              return fail_exchange(403, "access_denied", "maximum delegation depth exceeded",
+              return fail_exchange(400, "invalid_request", "maximum delegation depth exceeded",
                                    subject: subject_principal.actor, actor: actor_principal.actor)
             end
 
             if !@allowed_actor_roles.nil? && !@allowed_actor_roles.include?(actor_principal.role.to_s)
-              return fail_exchange(403, "access_denied", "actor is not authorized to perform delegated exchange",
+              return fail_exchange(400, "invalid_request", "actor is not authorized to perform delegated exchange",
                                    subject: subject_principal.actor, actor: actor_principal.actor)
             end
 
@@ -206,7 +220,7 @@ module SQLQL
               requested_audience: target_audience
             )
             if effective_principal.nil?
-              return fail_exchange(403, "access_denied", "delegation policy denied exchange",
+              return fail_exchange(400, "invalid_request", "delegation policy denied exchange",
                                    subject: subject_principal.actor, actor: actor_principal.actor)
             end
 
@@ -220,7 +234,7 @@ module SQLQL
               requested_audience: target_audience
             )
             if effective_principal.nil?
-              return fail_exchange(403, "access_denied", "requested scope or role attenuation denied",
+              return fail_exchange(400, "invalid_request", "requested scope or role attenuation denied",
                                    subject: subject_principal.actor, actor: actor_principal&.actor)
             end
           end
@@ -394,13 +408,11 @@ module SQLQL
           resource = non_empty(params["resource"])
 
           if !audience.nil? && !resource.nil? && audience != resource
-            return :invalid if !@allowed_audiences.nil? &&
-                               (!@allowed_audiences.include?(audience) || !@allowed_audiences.include?(resource))
+            return :invalid if !@allowed_audiences.include?(audience) || !@allowed_audiences.include?(resource)
           end
 
           target = audience || resource
-          return nil if target.nil?
-          return :invalid if !@allowed_audiences.nil? && !@allowed_audiences.include?(target)
+          return :invalid unless @allowed_audiences.include?(target || @token_issuer.audience)
 
           target
         end
@@ -424,7 +436,7 @@ module SQLQL
           if claims.is_a?(Hash) && claims.key?("scope")
             raw_subject_scope = claims["scope"]
             unless raw_subject_scope.is_a?(String)
-              return [:invalid_grant, nil, "subject_token has invalid scope claim"]
+              return [:invalid_subject, nil, "subject_token has invalid scope claim"]
             end
 
             subject_scopes = raw_subject_scope.strip.split(/\s+/).reject(&:empty?).uniq
@@ -448,8 +460,16 @@ module SQLQL
             return [:ok, requested_scopes.join(" "), nil]
           end
 
-          effective = requested_scopes.nil? ? nil : requested_scopes.join(" ")
-          [:ok, effective, nil]
+          if requested_scopes.nil?
+            # A receiver may read "no scope" as "unrestricted".
+            unless @allowed_scopes.nil?
+              return [:invalid_scope, nil, "scope is required because subject_token carries none"]
+            end
+
+            return [:ok, nil, nil]
+          end
+
+          [:ok, requested_scopes.join(" "), nil]
         end
 
         def non_empty(value)

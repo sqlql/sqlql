@@ -274,8 +274,8 @@ class AuthTokenExchangeTest < Test::Unit::TestCase
       "actor_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
     })
     assert_false(denied.ok?)
-    assert_equal(403, denied.status)
-    assert_equal("access_denied", denied.error)
+    assert_equal(400, denied.status)
+    assert_equal("invalid_request", denied.error)
 
     # Enabled delegation with allowed_actor_roles and max_delegation_depth: 2
     exchanger = Auth::TokenExchanger.new(
@@ -295,7 +295,7 @@ class AuthTokenExchangeTest < Test::Unit::TestCase
       "actor_token" => untrusted_svc_jwt,
       "actor_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
     })
-    assert_equal(403, bad_actor.status)
+    assert_equal(400, bad_actor.status)
 
     # Hop 1: svc:billing acting for user:alice
     hop1 = exchanger.exchange({
@@ -337,8 +337,8 @@ class AuthTokenExchangeTest < Test::Unit::TestCase
       "actor_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
     })
     assert_false(hop3.ok?)
-    assert_equal(403, hop3.status)
-    assert_equal("access_denied", hop3.error)
+    assert_equal(400, hop3.status)
+    assert_equal("invalid_request", hop3.error)
 
     # Re-exchanging a delegated token WITHOUT actor_token preserves act chain & acting_for
     narrowed = exchanger.exchange({
@@ -400,7 +400,7 @@ class AuthTokenExchangeTest < Test::Unit::TestCase
     # Client auth failure -> 401
     r_auth = exchanger.exchange({ "grant_type" => Auth::TokenExchanger::GRANT_TYPE }, env: {})
     assert_equal(401, r_auth.status)
-    assert_equal("unauthorized_client", r_auth.error)
+    assert_equal("invalid_client", r_auth.error)
 
     # Unsupported grant_type -> 400
     r_grant = exchanger.exchange({ "grant_type" => "client_credentials" }, env: ok_env)
@@ -442,14 +442,14 @@ class AuthTokenExchangeTest < Test::Unit::TestCase
     assert_equal(400, r_scope.status)
     assert_equal("invalid_scope", r_scope.error)
 
-    # Invalid subject token -> 400 invalid_grant
+    # Invalid subject token -> 400 invalid_request
     r_bad_sub = exchanger.exchange({
       "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
       "subject_token" => "bad",
       "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ID
     }, env: ok_env)
     assert_equal(400, r_bad_sub.status)
-    assert_equal("invalid_grant", r_bad_sub.error)
+    assert_equal("invalid_request", r_bad_sub.error)
 
     # Role attenuation downgrade succeeds
     r_down = exchanger.exchange({
@@ -461,15 +461,49 @@ class AuthTokenExchangeTest < Test::Unit::TestCase
     assert_true(r_down.ok?)
     assert_equal("viewer", token_issuer.verify(r_down.body["access_token"]).role)
 
-    # Role escalation denied -> 403
+    # Role escalation denied -> 400 invalid_request
     r_esc = exchanger.exchange({
       "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
       "subject_token" => "valid-subject",
       "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ID,
       "scope" => "role:superadmin"
     }, env: ok_env)
-    assert_equal(403, r_esc.status)
-    assert_equal("access_denied", r_esc.error)
+    assert_equal(400, r_esc.status)
+    assert_equal("invalid_request", r_esc.error)
+  end
+
+  def test_token_exchanger_defaults_for_audience_and_missing_scope
+    now = 1_700_000_000
+    token_issuer = Auth::TokenIssuer.new(
+      issuer: "https://sqlql.example.com",
+      signing_key: JWK::Key.generate("EdDSA", kid: "sqlql-1"),
+      clock: -> { now }
+    )
+    subject_token = token_issuer.issue(
+      principal: SQLQL::Core::Principal.new(actor: "user:alice", role: "admin", context: {})
+    ).access_token
+    exchange = lambda do |params = {}, **options|
+      Auth::TokenExchanger.new(subject_verifier: token_issuer, token_issuer: token_issuer, **options).exchange({
+        "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
+        "subject_token" => subject_token,
+        "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
+      }.merge(params))
+    end
+
+    # Without allowed_audiences only the issuer's own audience can be requested
+    assert_true(exchange.call.ok?)
+    assert_true(exchange.call({ "audience" => "https://sqlql.example.com" }).ok?)
+    assert_equal("invalid_target", exchange.call({ "audience" => "https://other.example.com" }).error)
+
+    # An omitted audience falls back to the issuer's, which must be allowed as well
+    other_only = ["https://other.example.com"]
+    assert_equal("invalid_target", exchange.call(allowed_audiences: other_only).error)
+    assert_true(exchange.call({ "audience" => "https://other.example.com" }, allowed_audiences: other_only).ok?)
+
+    # allowed_scopes never yields a token without any scope
+    r_no_scope = exchange.call(allowed_scopes: %w[query:read])
+    assert_equal([400, "invalid_scope"], [r_no_scope.status, r_no_scope.error])
+    assert_equal("query:read", exchange.call({ "scope" => "query:read" }, allowed_scopes: %w[query:read]).body["scope"])
   end
 
   def test_token_exchange_client_caches_refreshes_and_raises_on_errors
@@ -700,7 +734,7 @@ class AuthTokenExchangeTest < Test::Unit::TestCase
     })
     assert_false(r_at_exp.ok?)
     assert_equal(400, r_at_exp.status)
-    assert_equal("invalid_grant", r_at_exp.error)
+    assert_equal("invalid_request", r_at_exp.error)
     # Normal verify still honors leeway up to exp + 30, then rejects at exp + 31
     assert_not_nil(token_issuer.verify(t_last_sec.body["access_token"]))
 
@@ -712,7 +746,7 @@ class AuthTokenExchangeTest < Test::Unit::TestCase
     })
     assert_false(r_in_leeway.ok?)
     assert_equal(400, r_in_leeway.status)
-    assert_equal("invalid_grant", r_in_leeway.error)
+    assert_equal("invalid_request", r_in_leeway.error)
 
     now = original_exp + 31
     assert_nil(token_issuer.verify(t_last_sec.body["access_token"]))
@@ -798,7 +832,7 @@ class AuthTokenExchangeTest < Test::Unit::TestCase
     })
     assert_false(r_expired_actor.ok?)
     assert_equal(400, r_expired_actor.status)
-    assert_equal("invalid_grant", r_expired_actor.error)
+    assert_equal("invalid_request", r_expired_actor.error)
 
     hop1 = exchanger.exchange({
       "grant_type" => Auth::TokenExchanger::GRANT_TYPE,
@@ -1132,7 +1166,7 @@ class AuthTokenExchangeTest < Test::Unit::TestCase
       "subject_token_type" => Auth::TokenExchanger::TOKEN_TYPE_ACCESS
     })
     assert_equal(400, r_bad_type.status)
-    assert_equal("invalid_grant", r_bad_type.error)
+    assert_equal("invalid_request", r_bad_type.error)
 
     r_bad_param = exchanger.exchange({
       "grant_type" => Auth::TokenExchanger::GRANT_TYPE,

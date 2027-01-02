@@ -204,7 +204,10 @@ module SQLQL
           end
         end
 
+        # Neither a Query nor a Command: signed only when everything must be.
         def handle_token_exchange(env, request_id)
+          return signature_error(request_id) unless signature_acceptable?(env, :token_exchange)
+
           no_store = {
             "cache-control" => "no-store",
             "pragma" => "no-cache"
@@ -252,7 +255,11 @@ module SQLQL
           else
             resolve_metadata_url(@token_issuer.issuer, "/oauth/token", @oauth_token_path)
           end
-          payload = @token_issuer.openid_configuration(token_endpoint: token_endpoint, jwks_uri: jwks_uri)
+          payload = @token_issuer.openid_configuration(
+            token_endpoint: token_endpoint,
+            jwks_uri: jwks_uri,
+            token_endpoint_auth_methods: @token_exchanger&.client_auth_methods
+          )
           json_ok(200, payload, request_id, extra_headers: { "cache-control" => "public, max-age=300" })
         end
 

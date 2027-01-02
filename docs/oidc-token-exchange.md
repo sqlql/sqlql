@@ -95,7 +95,7 @@ When configured, `Rack::App` exposes:
 
 - `POST <path>/oauth/token` — RFC 8693 token exchange (`application/x-www-form-urlencoded`, responds with `Cache-Control: no-store` and `Pragma: no-cache`).
 - `GET <path>/.well-known/jwks.json` — Public JWKS (active signing key + `verification_keys`, never private parameters).
-- `GET <path>/.well-known/openid-configuration` — OIDC / OAuth 2.0 discovery metadata.
+- `GET <path>/.well-known/openid-configuration` — OIDC / OAuth 2.0 discovery metadata. With a `client_authenticator:`, pass `client_auth_methods:` (e.g. `["client_secret_basic"]`) to `TokenExchanger` so that `token_endpoint_auth_methods_supported` can be published.
 
 With neither `token_exchanger:` nor `token_issuer:` passed, all three endpoints return `404` and existing Rack behavior is unchanged.
 
@@ -129,7 +129,7 @@ SQLQL intentionally separates two role layers:
 1. **Application authorization role (`Core::Principal#role`)** — Resolved deterministically from verified OIDC claims via `Core::TrustPolicy` (and preserved in `sqlql_role` inside exchanged tokens, optionally narrowed via `role_attenuator:`). Enforced per request by `Core::LabelAuth`, `Core::CTEBuilder`, and `Core::CommandSpec#role_allowed?`.
 2. **PostgreSQL connection role (`sqlql_reader` / `sqlql_app`)** — Managed by `Adapters::Pg::Executor` (optionally passwordless via `Adapters::Pg::IamTokenProvider` for AWS RDS / Cloud SQL / Azure Entra ID) so stateless CTE queries stay compatible with PgBouncer / RDS Proxy transaction pooling.
 
-Per-request `SET LOCAL ROLE` on PostgreSQL is deliberately not enabled automatically here (see Open Question 2 below).
+Per-request `SET LOCAL ROLE` on PostgreSQL is deliberately not enabled automatically here (see Open Question 3 below).
 
 ## Security Policy
 
@@ -138,11 +138,17 @@ Per-request `SET LOCAL ROLE` on PostgreSQL is deliberately not enabled automatic
 | Algorithms | `RS256`, `ES256`, `EdDSA` | Asymmetric JWS only; `none`, symmetric `HS*`, and unsupported curves fail closed. Key type must agree with header `alg`. |
 | Issuer discovery | Explicit allowlist (`issuers:`) only | Prevents SSRF from attacker-controlled `iss` claims. Discovery verifies `doc["issuer"] == expected_issuer` (OIDC Discovery 1.0 §4.3). |
 | Transport | HTTPS required (`allow_insecure_http: false`) | Both `JWKSStore` and `TokenExchangeClient` refuse `http://` unless explicitly enabled for local development. |
-| Key rotation | `kid`-miss triggers refresh after `min_refresh_interval_seconds: 30` | Handles IdP key rotation seamlessly while bounding refresh rate against unknown-`kid` floods. Transient refresh errors keep still-valid cached keys. |
+| Key rotation | `kid`-miss triggers refresh after `min_refresh_interval_seconds: 30` | Handles IdP key rotation seamlessly while bounding refresh rate against unknown-`kid` floods. Transient refresh errors keep the cached keys. |
+| IdP outage | Last good keys stay usable for `max_stale_seconds: 3600` past their TTL | A failed fetch (network error, malformed response, or a `200` without a `keys` array) must not stop authentication. The cost is that a key the IdP withdraws during an outage is trusted for up to that long; set `max_stale_seconds: 0` on a `JWKSStore` to fail closed at the TTL. |
 | JWT type (`typ`) | `nil`, `jwt`, `at+jwt`, `application/at+jwt` | Rejects `logout+jwt`, `secevent+jwt`, and other cross-JWT confusion tokens (RFC 8725 §3.11). |
 | Delegation (`actor_token`) | Off by default (`allow_delegation: false`), `max_delegation_depth: 3` | Prevents arbitrary services from claiming on-behalf-of access unless explicitly opted in and allowed by `allowed_actor_roles` / `delegation_policy`. |
-| Token lifetime bounding | `exp = min(now + ttl, subject_exp, actor_exp)`; reject `exp <= now` with `400 invalid_grant` | Prevents indefinite re-exchange refresh loops, external short-lived token extension, and leeway-window resurrection (`exp <= now`). Uses one shared clock read (`now:`) per exchange; wrapped custom lambdas still enforce self-issued clamping via `TokenIssuer#verify_payload` (non-self-issued lambdas without expiry metadata cannot be clamped). |
-| Scope inheritance & attenuation | Subset of `subject_token` `scope` + `allowed_scopes`; omission inherits `subject_token` scope (intersected with `allowed_scopes`) | Prevents re-exchange privilege escalation and un-scoping by omitting `scope`. Empty `scope: ""` fails closed (`400 invalid_scope`), non-string `scope` fails closed (`400 invalid_grant`), and the resolved `effective_scope` is forwarded to `delegation_policy`, `role_attenuator`, and `audit_hook`. |
+| Token lifetime bounding | `exp = min(now + ttl, subject_exp, actor_exp)`; reject `exp <= now` with `400 invalid_request` | Prevents indefinite re-exchange refresh loops, external short-lived token extension, and leeway-window resurrection (`exp <= now`). Uses one shared clock read (`now:`) per exchange; wrapped custom lambdas still enforce self-issued clamping via `TokenIssuer#verify_payload` (non-self-issued lambdas without expiry metadata cannot be clamped). |
+| Scope inheritance & attenuation | Subset of `subject_token` `scope` + `allowed_scopes`; omission inherits `subject_token` scope (intersected with `allowed_scopes`) | Prevents re-exchange privilege escalation and un-scoping by omitting `scope`. Empty `scope: ""` fails closed (`400 invalid_scope`), non-string `scope` fails closed (`400 invalid_request`), and the resolved `effective_scope` is forwarded to `delegation_policy`, `role_attenuator`, and `audit_hook`. |
+| `scope` is not authorization | Carried in the token and passed to hooks only | SQLQL authorizes by `role`, and `scope` never reaches `Core::Principal`. Exchanging an `admin` token with `scope=query:read` still yields role `admin`. To make a narrower `scope` mean fewer permissions in SQLQL, set `role_attenuator:`; `allowed_scopes:` alone does not do it. |
+| `scope` with `allowed_scopes` | `400 invalid_scope` if neither the request nor `subject_token` has one | A token without `scope` may be read downstream as unrestricted. |
+| Target audience | Only the `token_issuer` audience unless `allowed_audiences:` lists others; an omitted `audience` is checked too | SQLQL-signed tokens must not be obtainable for arbitrary services. |
+| Error codes | RFC 8693 §2.2.2 / RFC 6749 §5.2 | A subject or actor token that is invalid or refused by policy is `400 invalid_request`; failed client authentication is `401 invalid_client`. |
+| HTTP Message Signatures | `/oauth/token` must be signed only with `signature_required_for: :all` | It is neither a Query nor a Command. A signature that is presented but invalid is always refused. |
 | Delegation audit mapping | RFC 8693 `sub` -> `acting_for`, `act.sub` -> `actor` | Preserves the end-user in `Core::AuditEvent#acting_for` and the acting service in `Core::AuditEvent#actor` across chained exchanges. |
 | Context claims (`sqlql_ctx`) | Safe identifier keys + scalar/primitive-array values only | Prevents injection of arbitrary nested objects into policy context; optional `allowed_context_keys:` restricts further. |
 | Token endpoint framing | Strict `application/x-www-form-urlencoded`, duplicate form keys rejected, `Cache-Control: no-store` | Complies with RFC 6749 §3.2 / §5.1 and RFC 8693 §2.1 while preventing parameter pollution. |
@@ -158,8 +164,9 @@ Per-request `SET LOCAL ROLE` on PostgreSQL is deliberately not enabled automatic
 
 ## Open questions for review
 
-1. **Shared JWKS with #12 (HTTP Message Signatures).** `Adapters::Auth::JWKSStore` and `JWK::Key` now provide reusable JWKS fetching, OIDC discovery, and `kid`-miss rotation for `RS256` / `ES256` / `EdDSA`. Should #12 adopt `JWKSStore` directly as its key resolver?
-2. **PostgreSQL `SET LOCAL ROLE` mapping.** Is application-level role enforcement (`Principal#role` -> `LabelAuth` + `CTEBuilder` + `CommandSpec`) sufficient, or should `Pg::Executor` also support an opt-in `SET LOCAL ROLE` mapped from a allowlisted `Principal#role` / `db_role` claim?
-3. **Opaque vs. JWT exchanged tokens.** Self-contained `at+jwt` tokens allow stateless verification on every web node and downstream service, at the cost of needing a `revoked_jti` store for immediate revocation before `exp` (default 5 minutes). Should `TokenExchanger` also support issuing opaque tokens backed by `BearerTokenAuthenticator`?
-4. **Built-in `private_key_jwt` client authentication.** Today `client_authenticator:` is a generic callable on `TokenExchanger`. Should SQLQL ship a first-class RFC 7523 `client_assertion` (`private_key_jwt`) verifier for confidential service callers?
-5. **Proof-of-possession binding (`cnf`).** Combining #8 with #12 (HTTP Message Signatures) or DPoP (RFC 9449) via a `cnf.jkt` thumbprint claim in issued SQLQL tokens would prevent stolen bearer-token replay across services. Is that worth adding once #12's shape settles?
+1. **`client_id` in `at+jwt` tokens.** RFC 9068 §2.2 requires a `client_id` claim, which issued tokens do not carry yet. `client_authenticator:` only answers yes or no, so the server has no verified client identity to put there. Should it return the client ID, should `client_id` become a required parameter, or should such tokens use `typ: "JWT"`?
+2. **Shared JWKS with #12 (HTTP Message Signatures).** `Adapters::Auth::JWKSStore` and `JWK::Key` now provide reusable JWKS fetching, OIDC discovery, and `kid`-miss rotation for `RS256` / `ES256` / `EdDSA`. Should #12 adopt `JWKSStore` directly as its key resolver?
+3. **PostgreSQL `SET LOCAL ROLE` mapping.** Is application-level role enforcement (`Principal#role` -> `LabelAuth` + `CTEBuilder` + `CommandSpec`) sufficient, or should `Pg::Executor` also support an opt-in `SET LOCAL ROLE` mapped from a allowlisted `Principal#role` / `db_role` claim?
+4. **Opaque vs. JWT exchanged tokens.** Self-contained `at+jwt` tokens allow stateless verification on every web node and downstream service, at the cost of needing a `revoked_jti` store for immediate revocation before `exp` (default 5 minutes). Should `TokenExchanger` also support issuing opaque tokens backed by `BearerTokenAuthenticator`?
+5. **Built-in `private_key_jwt` client authentication.** Today `client_authenticator:` is a generic callable on `TokenExchanger`. Should SQLQL ship a first-class RFC 7523 `client_assertion` (`private_key_jwt`) verifier for confidential service callers?
+6. **Proof-of-possession binding (`cnf`).** Combining #8 with #12 (HTTP Message Signatures) or DPoP (RFC 9449) via a `cnf.jkt` thumbprint claim in issued SQLQL tokens would prevent stolen bearer-token replay across services. Is that worth adding once #12's shape settles?
