@@ -30,6 +30,7 @@ sqlql/
 │       │   ├── invocation.rb    # Protocol-agnostic Query/Command dispatch shared by transports
 │       │   ├── json_rpc/        # Opt-in JSON-RPC 2.0 binding (see docs/json-rpc.md)
 │       │   ├── rack/            # Rack HTTP + SSE endpoint
+│       │   ├── http_signature/  # HTTP Message Signatures (RFC 9421) verifier & signer
 │       │   ├── rails/           # Rails Engine mount + schema import + Ruby commands
 │       │   ├── mcp/             # Auto-generated MCP server (describe_schema/query/run_command)
 │       │   └── spinel_ffi/      # Future: libpq / libpg_query FFI adapters for matz/spinel
