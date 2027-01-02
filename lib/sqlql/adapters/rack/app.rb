@@ -4,6 +4,7 @@ require "json"
 require "securerandom"
 require_relative "../../core/engine"
 require_relative "../../core/live_query"
+require_relative "../../core/principal"
 require_relative "sse"
 
 module SQLQL
