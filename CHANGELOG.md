@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Experimental, opt-in HTTP Message Signatures (RFC 9421) for the Rack adapter: `HTTPSignature::Verifier` for request signatures (`signature_verifier:`, required for Commands by default) and `HTTPSignature::Signer` for signed JSON responses (`response_signer:`), with `ed25519` and `ecdsa-p256-sha256`. See `docs/http-message-signatures.md`.
+
 ## [0.2.1] - 2026-12-18
 
 ### Added
