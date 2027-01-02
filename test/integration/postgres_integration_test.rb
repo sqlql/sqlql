@@ -12,6 +12,8 @@ require "sqlql/adapters/pg_query/parser"
 require "sqlql/adapters/pg/executor"
 require "sqlql/adapters/pg/migrator"
 require "sqlql/adapters/pg/command_syncer"
+require "sqlql/adapters/http_signature"
+require "sqlql/adapters/pg/replay_guard"
 require "sqlql/adapters/cdc/broker"
 require "sqlql/adapters/cdc/pg_notify"
 
@@ -96,6 +98,50 @@ class PostgresIntegrationTest < Test::Unit::TestCase
     omit("Local PostgreSQL initdb/pg_ctl not available") unless self.class.pg_available?
     @sock_dir = self.class.sock_dir
     @super_conn = self.class.db_conn
+  end
+
+  def test_signature_replay_guard_is_shared_between_processes_and_purges_expired_nonces
+    guard_class = SQLQL::Adapters::Pg::ReplayGuard
+    table = "app.signature_nonces"
+    @super_conn.exec(guard_class.create_table_sql(table: table))
+    @super_conn.exec("GRANT SELECT, INSERT, DELETE ON #{table} TO sqlql_app")
+    guards = Array.new(4) do
+      guard_class.new(
+        connection_factory: -> { PG.connect(host: @sock_dir, user: "sqlql_app", dbname: "sqlql_test") },
+        table: table,
+        purge_interval_seconds: 0
+      )
+    end
+    verification = lambda do |nonce, valid_until|
+      SQLQL::Adapters::HTTPSignature::Verification.new(
+        ok: true, reason: nil, label: "sqlql", keyid: "client-1", algorithm: "ed25519", components: [],
+        created: 0, expires: nil, nonce: nonce, tag: nil, valid_until: valid_until
+      )
+    end
+    now = Time.now.to_i
+
+    5.times do |round|
+      fresh = verification.call("race-#{round}", now + 330)
+      results = guards.map { |guard| Thread.new { guard.call(fresh) } }.map(&:value)
+      assert_equal(1, results.count(true))
+    end
+
+    # Within the purge margin the nonce is kept; past it the row is removed.
+    recent = verification.call("recent", now - 60)
+    assert_true(guards[0].call(recent))
+    assert_false(guards[1].call(recent))
+    assert_true(guards[0].call(verification.call("old", now - 3_600)))
+    assert_equal("6", @super_conn.exec("SELECT count(*) FROM #{table}").getvalue(0, 0))
+
+    # A dropped connection refuses one signature, then the guard recovers.
+    @super_conn.exec("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'sqlql_app'")
+    after = verification.call("after-restart", now + 330)
+    error = assert_raise(SQLQL::Adapters::HTTPSignature::Error) { guards[0].call(after) }
+    assert_equal(:replay_guard_unavailable, error.reason)
+    assert_true(guards[0].call(after))
+  ensure
+    guards&.each(&:close)
+    @super_conn&.exec("DROP TABLE IF EXISTS #{table}") if table
   end
 
   def test_full_end_to_end_migrator_command_dsl_cte_sandbox_and_pg_notify_live_query
