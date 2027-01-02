@@ -153,6 +153,25 @@ class RackAppHTTPSignatureTest < Test::Unit::TestCase
     assert_equal([], @handled)
   end
 
+  def test_json_rpc_endpoint_requires_a_signature_like_a_command
+    body = JSON.generate({
+      "jsonrpc" => "2.0", "id" => 1, "method" => "sqlql.command",
+      "params" => { "name" => "rename_user", "args" => { "user_id" => 7 } }
+    })
+    options = signed_options(uri: "http://example.org/sqlql/rpc", body: body, content_type: "application/json")
+    app = build_app(signature_verifier: @verifier, json_rpc: true)
+
+    refused = app.post("/sqlql/rpc", unsigned(options))
+    assert_equal(401, refused.status)
+    assert_equal({ "error" => "invalid or missing HTTP message signature" }, JSON.parse(refused.body))
+    assert_empty(@handled)
+
+    accepted = app.post("/sqlql/rpc", options)
+    assert_equal(200, accepted.status)
+    assert_equal({ "result" => { "renamed_id" => 7 } }, JSON.parse(accepted.body)["result"])
+    assert_equal(1, @handled.length)
+  end
+
   def test_queries_do_not_require_a_signature_by_default
     res = build_app(signature_verifier: @verifier).post("/sqlql", unsigned(query_options))
 

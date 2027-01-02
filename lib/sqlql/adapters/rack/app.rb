@@ -5,6 +5,7 @@ require "securerandom"
 require_relative "../../core/engine"
 require_relative "../../core/live_query"
 require_relative "sse"
+require_relative "../json_rpc"
 
 module SQLQL
   module Adapters
@@ -13,6 +14,9 @@ module SQLQL
       # Endpoints:
       #   QUERY or POST <path>        - Execute a SQLQL Query
       #   POST <path>/commands/<name> - Execute a registered SQLQL Command
+      #   POST <path>/rpc             - JSON-RPC 2.0 (opt-in with json_rpc: true,
+      #                                 see docs/json-rpc.md). Signature
+      #                                 requirements treat it as a Command.
       #
       # HTTP Message Signatures (RFC 9421) are opt-in, see
       # docs/http-message-signatures.md:
@@ -44,7 +48,9 @@ module SQLQL
           executor: nil,
           signature_verifier: nil,
           signature_required_for: :commands,
-          response_signer: nil
+          response_signer: nil,
+          json_rpc: false,
+          json_rpc_max_batch_size: JSONRPC::Handler::DEFAULT_MAX_BATCH_SIZE
         )
           unless SIGNATURE_REQUIREMENTS.include?(signature_required_for)
             raise ArgumentError, "signature_required_for must be one of #{SIGNATURE_REQUIREMENTS.inspect}"
@@ -62,6 +68,15 @@ module SQLQL
           @live_query_manager = live_query_manager
           @sse_max_events = sse_max_events
           @executor = executor
+          @rpc_path = @path == "/" ? "/rpc" : "#{@path}/rpc"
+          @dispatcher = Invocation::Dispatcher.new(engine: engine, executor: executor)
+          @json_rpc_handler = if json_rpc
+            JSONRPC::Handler.new(
+              dispatcher: @dispatcher,
+              max_batch_size: json_rpc_max_batch_size,
+              max_result_bytes: max_response_bytes
+            )
+          end
           @signature_verifier = signature_verifier
           @signature_required_for = signature_required_for
           @response_signer = response_signer
@@ -93,6 +108,10 @@ module SQLQL
             return json_error(404, "not found", request_id) if command_name.include?("/")
 
             handle_command(env, command_name, request_id)
+          elsif !@json_rpc_handler.nil? && req_path == @rpc_path
+            return method_not_allowed(request_id) unless method == "POST"
+
+            handle_json_rpc(env, request_id)
           else
             json_error(404, "not found", request_id)
           end
@@ -113,18 +132,18 @@ module SQLQL
           return json_error(400, parsed[:error], request_id) if parsed[:error]
 
           min_lsn = non_empty_string(env["HTTP_X_SQLQL_MIN_LSN"])
-          request = Core::QueryRequest.new(
-            sql: parsed[:sql],
-            context: auth[:context],
-            role: auth[:role],
-            actor: auth[:actor],
-            acting_for: auth[:acting_for],
-            why: parsed[:why],
-            request_id: request_id,
-            min_lsn: min_lsn
-          )
 
-          if !@live_query_manager.nil? && Core::LiveQueryParser.parse(request.sql).live?
+          if !@live_query_manager.nil? && Core::LiveQueryParser.parse(parsed[:sql]).live?
+            request = Core::QueryRequest.new(
+              sql: parsed[:sql],
+              context: auth[:context],
+              role: auth[:role],
+              actor: auth[:actor],
+              acting_for: auth[:acting_for],
+              why: parsed[:why],
+              request_id: request_id,
+              min_lsn: min_lsn
+            )
             return SSE.stream_response(
               live_query_manager: @live_query_manager,
               request: request,
@@ -133,15 +152,17 @@ module SQLQL
             )
           end
 
-          response = if !min_lsn.nil? && !@executor.nil? && @executor.respond_to?(:with_min_lsn)
-            @executor.with_min_lsn(min_lsn) { @engine.execute_query(request) }
+          outcome = @dispatcher.query(
+            sql: parsed[:sql],
+            auth: auth,
+            request_id: request_id,
+            why: parsed[:why],
+            min_lsn: min_lsn
+          )
+          if outcome.ok?
+            json_ok(200, outcome.rows, request_id)
           else
-            @engine.execute_query(request)
-          end
-          if response.ok?
-            json_ok(200, response.rows, request_id)
-          else
-            json_error(response.status, response.error, request_id)
+            json_error(outcome.status, outcome.error, request_id)
           end
         end
 
@@ -154,33 +175,59 @@ module SQLQL
           parsed = parse_command_body(env)
           return json_error(400, parsed[:error], request_id) if parsed[:error]
 
-          request = Core::CommandRequest.new(
+          outcome = @dispatcher.command(
             name: command_name,
             args: parsed[:args],
-            context: auth[:context],
-            role: auth[:role],
-            actor: auth[:actor],
-            acting_for: auth[:acting_for],
-            why: parsed[:why],
+            auth: auth,
             request_id: request_id,
+            why: parsed[:why],
             confirmation_token: parsed[:confirmation_token]
           )
-
-          response = @engine.execute_command(request)
-          if response.ok?
-            lsn = response.lsn || (@executor.respond_to?(:last_write_lsn) ? @executor.last_write_lsn : nil)
-            extra = lsn.nil? ? {} : { "x-sqlql-lsn" => lsn }
-            json_ok(200, { "result" => response.result }, request_id, extra_headers: extra)
-          elsif response.confirmation_required?
+          if outcome.ok?
+            extra = outcome.lsn.nil? ? {} : { "x-sqlql-lsn" => outcome.lsn }
+            json_ok(200, { "result" => outcome.result }, request_id, extra_headers: extra)
+          elsif outcome.confirmation_required?
             payload = {
               "confirmation_required" => true,
-              "confirmation_token" => response.confirmation_token,
-              "preview" => response.preview
+              "confirmation_token" => outcome.confirmation_token,
+              "preview" => outcome.preview
             }
             json_ok(202, payload, request_id)
           else
-            json_error(response.status, response.error, request_id)
+            json_error(outcome.status, outcome.error, request_id)
           end
+        end
+
+        # Authentication and media type are HTTP concerns and answer with an
+        # HTTP status. Once the envelope is handed to the handler, every
+        # outcome, errors included, is a JSON-RPC response with HTTP 200.
+        #
+        # A batch may contain Commands and cannot be classified before it is
+        # parsed, so for signatures the whole endpoint counts as a Command.
+        def handle_json_rpc(env, request_id)
+          return signature_error(request_id) unless signature_acceptable?(env, :commands)
+
+          auth = authenticate(env)
+          return json_error(401, "unauthorized", request_id) if auth.nil?
+
+          media_type = env["CONTENT_TYPE"].to_s.partition(";").first.strip.downcase
+          unless media_type == "application/json"
+            return json_error(415, "unsupported or missing content type", request_id)
+          end
+
+          response = @json_rpc_handler.handle(
+            read_body(env),
+            auth: auth,
+            request_id: request_id,
+            default_why: extract_why_header(env),
+            on_internal_error: lambda do |error, call_request_id|
+              errors = env["rack.errors"]
+              errors.puts("sqlql json-rpc internal error (request_id=#{call_request_id}): #{error.class}: #{error.message}") unless errors.nil?
+            end
+          )
+          return [204, { "x-request-id" => request_id }, []] if response.nil?
+
+          [200, base_headers(request_id), [@json_rpc_handler.serialize(response)]]
         end
 
         # Runs before authentication so the verified signature is available to

@@ -50,6 +50,9 @@ to stream the snapshot and updates.
 Use `POST` with the same body if your client, proxy, or router does not support
 `QUERY`. Commands and the HTTP MCP endpoint still require `POST`.
 
+An opt-in JSON-RPC 2.0 endpoint (`json_rpc: true`, `POST /sqlql/rpc`) exposes the
+same Query and Command execution in RPC style. See [docs/json-rpc.md](docs/json-rpc.md).
+
 ## Quick CLI Commands
 
 ```bash
