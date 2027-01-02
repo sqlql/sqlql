@@ -2,6 +2,7 @@
 
 require "json"
 require "securerandom"
+require "uri"
 require_relative "../../core/engine"
 require_relative "../../core/live_query"
 require_relative "sse"
@@ -22,6 +23,7 @@ module SQLQL
       #   response_signer:        an HTTPSignature::Signer for JSON responses
       class App
         CONTENT_TYPE_JSON = "application/json; charset=utf-8"
+        CONTENT_TYPE_FORM = "application/x-www-form-urlencoded"
         QUERY_METHODS = %w[QUERY POST].freeze
         QUERY_MEDIA_TYPES = %w[application/sql application/json text/plain].freeze
         SIGNATURE_REQUIREMENTS = %i[commands all none].freeze
@@ -44,7 +46,9 @@ module SQLQL
           executor: nil,
           signature_verifier: nil,
           signature_required_for: :commands,
-          response_signer: nil
+          response_signer: nil,
+          token_exchanger: nil,
+          token_issuer: nil
         )
           unless SIGNATURE_REQUIREMENTS.include?(signature_required_for)
             raise ArgumentError, "signature_required_for must be one of #{SIGNATURE_REQUIREMENTS.inspect}"
@@ -53,6 +57,9 @@ module SQLQL
           @engine = engine
           @path = normalize_path(path)
           @commands_prefix = @path == "/" ? "/commands/" : "#{@path}/commands/"
+          @oauth_token_path = @path == "/" ? "/oauth/token" : "#{@path}/oauth/token"
+          @jwks_path = @path == "/" ? "/.well-known/jwks.json" : "#{@path}/.well-known/jwks.json"
+          @openid_config_path = @path == "/" ? "/.well-known/openid-configuration" : "#{@path}/.well-known/openid-configuration"
           @authenticator = authenticator
           @default_role = default_role
           @allow_anonymous = allow_anonymous
@@ -62,6 +69,8 @@ module SQLQL
           @live_query_manager = live_query_manager
           @sse_max_events = sse_max_events
           @executor = executor
+          @token_exchanger = token_exchanger
+          @token_issuer = token_issuer
           @signature_verifier = signature_verifier
           @signature_required_for = signature_required_for
           @response_signer = response_signer
@@ -93,6 +102,18 @@ module SQLQL
             return json_error(404, "not found", request_id) if command_name.include?("/")
 
             handle_command(env, command_name, request_id)
+          elsif !@token_exchanger.nil? && req_path == @oauth_token_path
+            return method_not_allowed(request_id, "POST") unless method == "POST"
+
+            handle_token_exchange(env, request_id)
+          elsif !@token_issuer.nil? && req_path == @jwks_path
+            return method_not_allowed(request_id, "GET") unless method == "GET"
+
+            handle_jwks(request_id)
+          elsif !@token_issuer.nil? && req_path == @openid_config_path
+            return method_not_allowed(request_id, "GET") unless method == "GET"
+
+            handle_openid_configuration(request_id)
           else
             json_error(404, "not found", request_id)
           end
@@ -181,6 +202,96 @@ module SQLQL
           else
             json_error(response.status, response.error, request_id)
           end
+        end
+
+        # Neither a Query nor a Command: signed only when everything must be.
+        def handle_token_exchange(env, request_id)
+          return signature_error(request_id) unless signature_acceptable?(env, :token_exchange)
+
+          no_store = {
+            "cache-control" => "no-store",
+            "pragma" => "no-cache"
+          }
+          media_type = env["CONTENT_TYPE"].to_s.partition(";").first.strip.downcase
+          unless media_type == CONTENT_TYPE_FORM
+            return oauth_json(
+              400,
+              {
+                "error" => "invalid_request",
+                "error_description" => "content-type must be application/x-www-form-urlencoded"
+              },
+              request_id,
+              extra_headers: no_store
+            )
+          end
+
+          params = parse_form_body(read_body(env))
+          if params.nil?
+            return oauth_json(
+              400,
+              {
+                "error" => "invalid_request",
+                "error_description" => "malformed or duplicate form parameters"
+              },
+              request_id,
+              extra_headers: no_store
+            )
+          end
+
+          result = @token_exchanger.exchange(params, env: env)
+          headers = no_store
+          headers = headers.merge("www-authenticate" => "Bearer") if result.status == 401
+          oauth_json(result.status, result.body, request_id, extra_headers: headers)
+        end
+
+        def handle_jwks(request_id)
+          json_ok(200, @token_issuer.jwks, request_id, extra_headers: { "cache-control" => "public, max-age=300" })
+        end
+
+        def handle_openid_configuration(request_id)
+          jwks_uri = resolve_metadata_url(@token_issuer.issuer, "/.well-known/jwks.json", @jwks_path)
+          token_endpoint = if @token_exchanger.nil?
+            nil
+          else
+            resolve_metadata_url(@token_issuer.issuer, "/oauth/token", @oauth_token_path)
+          end
+          payload = @token_issuer.openid_configuration(
+            token_endpoint: token_endpoint,
+            jwks_uri: jwks_uri,
+            token_endpoint_auth_methods: @token_exchanger&.client_auth_methods
+          )
+          json_ok(200, payload, request_id, extra_headers: { "cache-control" => "public, max-age=300" })
+        end
+
+        def resolve_metadata_url(issuer_url, suffix, full_path)
+          base = issuer_url.to_s.chomp("/")
+          issuer_path = normalize_path(URI.parse(base).path)
+          if issuer_path == @path || @path == "/"
+            "#{base}#{suffix}"
+          else
+            "#{base}#{full_path}"
+          end
+        rescue URI::InvalidURIError
+          "#{base}#{suffix}"
+        end
+
+        def parse_form_body(raw_body)
+          pairs = URI.decode_www_form(raw_body)
+          params = {}
+          pairs.each do |key, value|
+            return nil if params.key?(key)
+
+            params[key] = value
+          end
+          params
+        rescue ArgumentError
+          nil
+        end
+
+        def oauth_json(status, payload, request_id, extra_headers: {})
+          headers = base_headers(request_id).merge(extra_headers)
+          body = JSON.generate(payload)
+          [status, headers, [body]]
         end
 
         # Runs before authentication so the verified signature is available to

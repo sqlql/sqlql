@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Experimental, opt-in HTTP Message Signatures (RFC 9421) for the Rack adapter: `HTTPSignature::Verifier` for request signatures (`signature_verifier:`, required for Commands by default) and `HTTPSignature::Signer` for signed JSON responses (`response_signer:`), with `ed25519` and `ecdsa-p256-sha256`. See `docs/http-message-signatures.md`.
+- Opt-in OIDC discovery, shared `JWKSStore` (`RS256` / `ES256` / `EdDSA`), JWT `TokenIssuer`, RFC 8693 `TokenExchanger`, `TokenExchangeClient`, and Rack OAuth/OIDC endpoints (`<path>/oauth/token`, `/.well-known/jwks.json`, `/.well-known/openid-configuration`).
 
 ## [0.2.1] - 2026-12-18
 

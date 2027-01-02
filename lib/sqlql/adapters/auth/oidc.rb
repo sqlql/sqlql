@@ -2,39 +2,62 @@
 
 require "digest"
 require "json"
-require "net/http"
 require "openssl"
-require "uri"
 require_relative "../../core/principal"
+require_relative "jwks"
+require_relative "verified_token"
 
 module SQLQL
   module Adapters
     module Auth
-      # Verifies OIDC / Workload Identity Federation (WIF) JWTs against a JWKS
-      # endpoint or provider (supporting RS256 and ES256 via Ruby stdlib OpenSSL)
-      # and resolves verified claims through Core::TrustPolicy into a Principal.
+      # Verifies OIDC / Workload Identity Federation (WIF) JWTs against a single
+      # JWKS store or a map of trusted issuers (supporting RS256, ES256, and EdDSA
+      # via Ruby stdlib OpenSSL) and resolves verified claims through
+      # Core::TrustPolicy into a Principal.
       class OIDCVerifier
-        ALLOWED_ALGORITHMS = %w[RS256 ES256].freeze
+        ALLOWED_ALGORITHMS = JWK::SUPPORTED_ALGORITHMS
+        DEFAULT_ALLOWED_TYPES = %w[jwt at+jwt application/at+jwt].freeze
 
         def initialize(
-          trust_policy:,
+          trust_policy: nil,
           jwks_uri: nil,
           jwks_provider: nil,
           jwks: nil,
+          jwks_store: nil,
+          issuers: nil,
           jwks_ttl_seconds: 300,
+          min_refresh_interval_seconds: 30,
           leeway_seconds: 30,
+          max_token_age_seconds: nil,
+          allowed_types: DEFAULT_ALLOWED_TYPES,
+          allow_insecure_http: false,
+          http_getter: nil,
+          revoked_jti: nil,
           clock: nil
         )
           @trust_policy = trust_policy
-          @jwks_uri = jwks_uri
-          @jwks_provider = jwks_provider
-          @static_jwks = jwks
-          @jwks_ttl_seconds = jwks_ttl_seconds
           @leeway_seconds = leeway_seconds
+          @max_token_age_seconds = max_token_age_seconds
+          @allowed_types = allowed_types.nil? ? nil : allowed_types.map { |t| t.to_s.downcase }
+          @revoked_jti = revoked_jti
           @clock = clock || -> { Time.now.to_i }
-          @cached_keys = nil
-          @cached_at = nil
-          @mutex = Mutex.new
+
+          @issuer_stores = build_issuer_stores(
+            issuers,
+            ttl_seconds: jwks_ttl_seconds,
+            min_refresh_interval_seconds: min_refresh_interval_seconds,
+            allow_insecure_http: allow_insecure_http,
+            http_getter: http_getter
+          )
+          @jwks_store = jwks_store || build_default_store(
+            jwks: jwks,
+            jwks_provider: jwks_provider,
+            jwks_uri: jwks_uri,
+            ttl_seconds: jwks_ttl_seconds,
+            min_refresh_interval_seconds: min_refresh_interval_seconds,
+            allow_insecure_http: allow_insecure_http,
+            http_getter: http_getter
+          )
         end
 
         def call(token)
@@ -42,47 +65,130 @@ module SQLQL
         end
 
         def verify(token)
+          verify_with_metadata(token)&.principal
+        end
+
+        def verify_with_metadata(token, _env = nil)
+          return nil if @trust_policy.nil?
+
+          claims = verify_claims(token)
+          return nil if claims.nil?
+
+          principal = @trust_policy.resolve(claims)
+          return nil if principal.nil?
+
+          VerifiedToken.new(
+            principal: principal,
+            expires_at: claims.expires_at,
+            claims: claims.claims,
+            self_issued: false
+          )
+        end
+
+        def verify_claims(token)
           return nil unless token.is_a?(String)
 
-          parts = token.split(".")
+          parts = token.split(".", -1)
           return nil unless parts.length == 3
 
           header = decode_json_segment(parts[0])
           payload = decode_json_segment(parts[1])
-          signature = decode_base64url(parts[2])
+          signature = Base64URL.decode(parts[2])
           return nil if header.nil? || payload.nil? || signature.nil?
 
           alg = header["alg"]
           return nil unless ALLOWED_ALGORITHMS.include?(alg)
+          return nil unless valid_type?(header["typ"])
 
           now = @clock.call
           return nil unless valid_timestamps?(payload, now)
+          return nil if jti_revoked?(payload["jti"])
+
+          store = resolve_store(payload["iss"])
+          return nil if store.nil?
 
           signing_input = "#{parts[0]}.#{parts[1]}"
-          key = find_key(header["kid"], alg)
-          return nil if key.nil?
-          return nil unless verify_signature(key, alg, signing_input, signature)
+          keys = store.find_keys(kid: header["kid"], alg: alg)
+          return nil if keys.empty?
+          return nil unless keys.any? { |key| key.verify(signing_input, signature) }
 
-          claims = Core::VerifiedClaims.new(
+          Core::VerifiedClaims.new(
             issuer: payload["iss"].to_s,
             subject: payload["sub"].to_s,
             audience: payload["aud"],
             claims: payload,
             expires_at: payload["exp"]
           )
-          @trust_policy.resolve(claims)
         rescue OpenSSL::PKey::PKeyError, OpenSSL::ASN1::ASN1Error, ArgumentError
           nil
         end
 
         def clear_cache!
-          @mutex.synchronize do
-            @cached_keys = nil
-            @cached_at = nil
-          end
+          @jwks_store&.clear_cache!
+          @issuer_stores&.each_value(&:clear_cache!)
         end
 
         private
+
+        def build_issuer_stores(issuers, ttl_seconds:, min_refresh_interval_seconds:, allow_insecure_http:, http_getter:)
+          return nil if issuers.nil? || issuers.empty?
+
+          stores = {}
+          issuers.each do |issuer_url, cfg|
+            iss = issuer_url.to_s
+            stores[iss] = if cfg.is_a?(JWKSStore)
+              cfg
+            elsif cfg.is_a?(Hash)
+              JWKSStore.new(
+                jwks: cfg[:jwks],
+                jwks_provider: cfg[:jwks_provider],
+                jwks_uri: cfg[:jwks_uri],
+                issuer: iss,
+                discover: cfg.fetch(:discover, cfg[:jwks].nil? && cfg[:jwks_provider].nil? && cfg[:jwks_uri].nil?),
+                ttl_seconds: cfg.fetch(:ttl_seconds, ttl_seconds),
+                min_refresh_interval_seconds: cfg.fetch(:min_refresh_interval_seconds, min_refresh_interval_seconds),
+                allow_insecure_http: cfg.fetch(:allow_insecure_http, allow_insecure_http),
+                http_getter: cfg.fetch(:http_getter, http_getter),
+                clock: @clock
+              )
+            else
+              raise ArgumentError, "issuer entry for '#{iss}' must be a JWKSStore or Hash"
+            end
+          end
+          stores
+        end
+
+        def build_default_store(jwks:, jwks_provider:, jwks_uri:, ttl_seconds:, min_refresh_interval_seconds:, allow_insecure_http:, http_getter:)
+          return nil if jwks.nil? && jwks_provider.nil? && jwks_uri.nil? && !@issuer_stores.nil?
+
+          JWKSStore.new(
+            jwks: jwks,
+            jwks_provider: jwks_provider,
+            jwks_uri: jwks_uri,
+            ttl_seconds: ttl_seconds,
+            min_refresh_interval_seconds: min_refresh_interval_seconds,
+            allow_insecure_http: allow_insecure_http,
+            http_getter: http_getter,
+            clock: @clock
+          )
+        end
+
+        def resolve_store(issuer)
+          if !@issuer_stores.nil?
+            return nil unless issuer.is_a?(String) && !issuer.empty?
+
+            return @issuer_stores[issuer]
+          end
+
+          @jwks_store
+        end
+
+        def valid_type?(typ)
+          return true if typ.nil? || @allowed_types.nil?
+          return false unless typ.is_a?(String)
+
+          @allowed_types.include?(typ.strip.downcase)
+        end
 
         def valid_timestamps?(payload, now)
           exp = payload["exp"]
@@ -95,113 +201,26 @@ module SQLQL
             return false if now + @leeway_seconds < nbf
           end
 
+          iat = payload["iat"]
+          if !iat.nil?
+            return false unless iat.is_a?(Numeric)
+            return false if iat > now + @leeway_seconds
+            if !@max_token_age_seconds.nil? && (now - iat) > (@max_token_age_seconds + @leeway_seconds)
+              return false
+            end
+          end
+
           true
         end
 
-        def find_key(kid, alg)
-          keys = current_keys
-          candidates = if kid.nil?
-            keys
-          else
-            keys.select { |entry| entry[:kid] == kid }
-          end
+        def jti_revoked?(jti)
+          return false if @revoked_jti.nil? || jti.nil?
 
-          entry = candidates.find { |e| e[:alg].nil? || e[:alg] == alg }
-          entry ? entry[:pkey] : nil
-        end
-
-        def current_keys
-          @mutex.synchronize do
-            now = @clock.call
-            if @cached_keys.nil? || (@static_jwks.nil? && (@cached_at.nil? || (now - @cached_at) >= @jwks_ttl_seconds))
-              raw_jwks = fetch_jwks
-              @cached_keys = parse_jwks(raw_jwks)
-              @cached_at = now
-            end
-            @cached_keys
-          end
-        end
-
-        def fetch_jwks
-          return @static_jwks unless @static_jwks.nil?
-          return @jwks_provider.call unless @jwks_provider.nil?
-          return { "keys" => [] } if @jwks_uri.nil?
-
-          uri = URI.parse(@jwks_uri)
-          res = Net::HTTP.get_response(uri)
-          return { "keys" => [] } unless res.is_a?(Net::HTTPSuccess)
-
-          JSON.parse(res.body)
-        end
-
-        def parse_jwks(jwks_hash)
-          return [] unless jwks_hash.is_a?(Hash) && jwks_hash["keys"].is_a?(Array)
-
-          parsed = []
-          jwks_hash["keys"].each do |jwk|
-            next unless jwk.is_a?(Hash)
-
-            pkey = build_pkey_from_jwk(jwk)
-            next if pkey.nil?
-
-            parsed << { kid: jwk["kid"], alg: jwk["alg"], pkey: pkey }
-          end
-          parsed
-        end
-
-        def build_pkey_from_jwk(jwk)
-          case jwk["kty"]
-          when "RSA"
-            n_bytes = decode_base64url(jwk["n"])
-            e_bytes = decode_base64url(jwk["e"])
-            return nil if n_bytes.nil? || e_bytes.nil?
-
-            asn1 = OpenSSL::ASN1::Sequence.new([
-              OpenSSL::ASN1::Integer.new(OpenSSL::BN.new(n_bytes, 2)),
-              OpenSSL::ASN1::Integer.new(OpenSSL::BN.new(e_bytes, 2))
-            ])
-            OpenSSL::PKey::RSA.new(asn1.to_der)
-          when "EC"
-            return nil unless jwk["crv"] == "P-256"
-
-            x_bytes = decode_base64url(jwk["x"])
-            y_bytes = decode_base64url(jwk["y"])
-            return nil if x_bytes.nil? || y_bytes.nil?
-
-            point_bytes = "\x04".b + x_bytes.rjust(32, "\x00".b) + y_bytes.rjust(32, "\x00".b)
-            spki = OpenSSL::ASN1::Sequence.new([
-              OpenSSL::ASN1::Sequence.new([
-                OpenSSL::ASN1::ObjectId.new("1.2.840.10045.2.1"),
-                OpenSSL::ASN1::ObjectId.new("1.2.840.10045.3.1.7")
-              ]),
-              OpenSSL::ASN1::BitString.new(point_bytes)
-            ])
-            OpenSSL::PKey.read(spki.to_der)
-          end
-        end
-
-        def verify_signature(pkey, alg, signing_input, signature)
-          digest = OpenSSL::Digest::SHA256.new
-          case alg
-          when "RS256"
-            pkey.verify(digest, signature, signing_input)
-          when "ES256"
-            return false unless signature.bytesize == 64
-
-            r = OpenSSL::BN.new(signature.byteslice(0, 32), 2)
-            s = OpenSSL::BN.new(signature.byteslice(32, 32), 2)
-            der_sig = OpenSSL::ASN1::Sequence.new([
-              OpenSSL::ASN1::Integer.new(r),
-              OpenSSL::ASN1::Integer.new(s)
-            ]).to_der
-            pkey.verify(digest, der_sig, signing_input)
-          else
-            false
-          end
+          !!@revoked_jti.call(jti.to_s)
         end
 
         def decode_json_segment(segment)
-          raw = decode_base64url(segment)
+          raw = Base64URL.decode(segment)
           return nil if raw.nil?
 
           parsed = JSON.parse(raw)
@@ -209,19 +228,59 @@ module SQLQL
         rescue JSON::ParserError
           nil
         end
+      end
 
-        def decode_base64url(str)
-          return nil unless str.is_a?(String)
-          return nil unless /\A[A-Za-z0-9\-_]+\z/.match?(str)
+      # Chains multiple authenticators (e.g., TokenIssuer -> OIDCVerifier -> BearerTokenAuthenticator)
+      # and returns the first resolved Principal / auth hash.
+      class CompositeAuthenticator
+        def initialize(authenticators)
+          @authenticators = Array(authenticators).freeze
+        end
 
-          padded = str.tr("-_", "+/")
-          rem = padded.length % 4
-          return nil if rem == 1
-
-          padded += "=" * (4 - rem) unless rem == 0
-          padded.unpack1("m0")
-        rescue ArgumentError
+        def call(token, env = nil)
+          @authenticators.each do |auth|
+            result = invoke(auth, token, env)
+            return result unless result.nil?
+          end
           nil
+        end
+
+        def verify_with_metadata(token, env = nil)
+          @authenticators.each do |auth|
+            result = invoke_with_metadata(auth, token, env)
+            return result unless result.nil?
+          end
+          nil
+        end
+
+        private
+
+        def invoke_with_metadata(auth, token, env)
+          if auth.respond_to?(:verify_with_metadata)
+            method_obj = auth.method(:verify_with_metadata)
+            positional_count = method_obj.parameters.count { |type, _| type == :req || type == :opt }
+            has_rest = method_obj.parameters.any? { |type, _| type == :rest }
+            res = (has_rest || positional_count >= 2) ? auth.verify_with_metadata(token, env) : auth.verify_with_metadata(token)
+            return res if res.is_a?(VerifiedToken)
+            return VerifiedToken.new(principal: res) if res.is_a?(Core::Principal)
+
+            return nil
+          end
+
+          res = invoke(auth, token, env)
+          return res if res.is_a?(VerifiedToken)
+          return VerifiedToken.new(principal: res) if res.is_a?(Core::Principal)
+
+          nil
+        end
+
+        def invoke(auth, token, env)
+          arity = auth.respond_to?(:arity) ? auth.arity : auth.method(:call).arity
+          if arity == 1
+            auth.call(token)
+          else
+            auth.call(token, env)
+          end
         end
       end
 
@@ -259,6 +318,10 @@ module SQLQL
         end
 
         def call(raw_token)
+          verify_with_metadata(raw_token)&.principal
+        end
+
+        def verify_with_metadata(raw_token, _env = nil)
           return nil unless raw_token.is_a?(String) && !raw_token.empty?
 
           candidate = Digest::SHA256.hexdigest(raw_token)
@@ -276,7 +339,12 @@ module SQLQL
           return nil if matched.nil?
           return nil if !matched[:expires_at].nil? && now > matched[:expires_at]
 
-          matched[:principal]
+          VerifiedToken.new(
+            principal: matched[:principal],
+            expires_at: matched[:expires_at],
+            claims: nil,
+            self_issued: false
+          )
         end
       end
     end
