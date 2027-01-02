@@ -17,6 +17,18 @@ module SQLQL
       end
 
       def build(sql, parsed_query: nil, correlation_comment: nil)
+        build_wrapped(sql, parsed_query: parsed_query, correlation_comment: correlation_comment, wrap_json: true)
+      end
+
+      # Build CTE-sandboxed SQL without `SELECT JSON_AGG(t)` so tabular/columnar
+      # executors (e.g. Apache Arrow) can read typed columns directly from PostgreSQL.
+      def build_tabular(sql, parsed_query: nil, correlation_comment: nil)
+        build_wrapped(sql, parsed_query: parsed_query, correlation_comment: correlation_comment, wrap_json: false)
+      end
+
+      private
+
+      def build_wrapped(sql, parsed_query:, correlation_comment:, wrap_json:)
         parsed = parsed_query
         if parsed.nil?
           raise ArgumentError, "parser or parsed_query is required" if @parser.nil?
@@ -36,16 +48,30 @@ module SQLQL
         end
 
         ctes = cte_parts.join(", ")
-        inner = if @max_rows
-          "SELECT * FROM (#{sql}) __sqlql_user_query LIMIT #{@max_rows + 1}"
-        else
-          sql
-        end
 
-        wrapped = if ctes.empty?
-          "SELECT JSON_AGG(t) FROM (#{inner}) t"
+        wrapped = if wrap_json
+          inner = if @max_rows
+            "SELECT * FROM (#{sql}) __sqlql_user_query LIMIT #{@max_rows + 1}"
+          else
+            sql
+          end
+          if ctes.empty?
+            "SELECT JSON_AGG(t) FROM (#{inner}) t"
+          else
+            "WITH #{ctes} SELECT JSON_AGG(t) FROM (#{inner}) t"
+          end
         else
-          "WITH #{ctes} SELECT JSON_AGG(t) FROM (#{inner}) t"
+          # Always wrap in a subquery so user CTEs (`WITH ...`) never clash with sandbox CTEs.
+          inner = if @max_rows
+            "SELECT * FROM (#{sql}) __sqlql_user_query LIMIT #{@max_rows + 1}"
+          else
+            "SELECT * FROM (#{sql}) __sqlql_user_query"
+          end
+          if ctes.empty?
+            inner
+          else
+            "WITH #{ctes} #{inner}"
+          end
         end
 
         if !correlation_comment.nil? && !correlation_comment.empty?
@@ -54,8 +80,6 @@ module SQLQL
           wrapped
         end
       end
-
-      private
 
       # Collect all non-schema-qualified TableRef names anywhere in the query
       # (including inside user CTEs) so even shadowed table names get protected upstream.

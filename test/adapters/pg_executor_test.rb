@@ -276,6 +276,32 @@ class PgExecutorTest < Test::Unit::TestCase
     assert_equal("0/ABC", executor.last_write_lsn)
   end
 
+  def test_execute_tabular_extracts_column_metadata_and_values_in_read_only_tx
+    tabular_result = Object.new
+    def tabular_result.nfields = 3
+    def tabular_result.ntuples = 2
+    def tabular_result.fname(i) = %w[id amount note][i]
+    def tabular_result.ftype(i) = [20, 1700, 25][i]
+    def tabular_result.fmod(i) = [-1, (10 << 16) + 2 + 4, -1][i]
+    def tabular_result.column_values(i) = [["1", "2"], ["12.34", nil], %w[a b]][i]
+
+    conn = FakeConnection.new(url: "postgres://reader/app", query_result: tabular_result)
+    executor = SQLQL::Adapters::Pg::Executor.new(
+      read_url: "postgres://reader/app",
+      statement_timeout_ms: 1500,
+      connection_factory: ->(_url) { conn }
+    )
+
+    res = executor.execute_tabular("SELECT id, amount, note FROM orders")
+    assert_equal(2, res.row_count)
+    assert_equal(%w[id amount note], res.columns.map { |c| c.name })
+    assert_equal(%w[int8 numeric text], res.columns.map { |c| c.pg_type })
+    assert_equal([20, 1700, 25], res.columns.map { |c| c.pg_oid })
+    assert_equal([["1", "2"], ["12.34", nil], %w[a b]], res.column_values)
+    assert_includes(conn.executed, "SET TRANSACTION READ ONLY")
+    assert_includes(conn.executed, "SET LOCAL statement_timeout = '1500ms'")
+  end
+
   def test_query_and_command_cannot_overlap_on_a_shared_connection
     conn = FakeConnection.new(url: "shared")
     executor = SQLQL::Adapters::Pg::Executor.new(connection: conn)
@@ -301,5 +327,10 @@ class PgExecutorTest < Test::Unit::TestCase
     release.close
     reader&.join
     writer&.join
+  end
+
+  def test_postgres_text_fallback_type_names
+    types = SQLQL::Adapters::Pg::Executor::PG_OID_TYPES
+    assert_equal(%w[inet int4[] text[] interval timetz], types.values_at(869, 1007, 1009, 1186, 1266))
   end
 end

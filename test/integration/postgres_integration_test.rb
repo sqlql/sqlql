@@ -14,6 +14,9 @@ require "sqlql/adapters/pg/migrator"
 require "sqlql/adapters/pg/command_syncer"
 require "sqlql/adapters/cdc/broker"
 require "sqlql/adapters/cdc/pg_notify"
+require "sqlql/adapters/rack/app"
+require "sqlql/adapters/arrow"
+require "rack"
 
 class PostgresIntegrationTest < Test::Unit::TestCase
   class CountingExecutor < SQLQL::Adapters::Pg::Executor
@@ -514,5 +517,177 @@ class PostgresIntegrationTest < Test::Unit::TestCase
     cleanup = PG.connect(host: @sock_dir, user: "sqlql_super", dbname: "postgres")
     cleanup.exec("DROP DATABASE IF EXISTS demo_blog_e2e")
     cleanup.close
+  end
+
+  def test_arrow_file_preserves_postgres_special_values_and_unregistered_oid
+    conn = PG.connect(host: @sock_dir, user: "sqlql_reader", dbname: "sqlql_test")
+    executor = SQLQL::Adapters::Pg::Executor.new(read_connection: conn)
+    table = executor.execute_tabular(<<~SQL)
+      SELECT 'infinity'::date AS d, '24:00:00'::time AS t,
+             '0001-01-01 00:00:00 BC'::timestamp AS ancient,
+             '294276-12-31 00:00:00'::timestamp AS distant,
+             ARRAY[1,2] AS ids, point(1,2) AS location
+    SQL
+    arrow = SQLQL::Adapters::Arrow
+    result = arrow.decode_file(arrow.encode_file(table))
+    assert_equal(["infinity"], result.column("d"))
+    assert_equal(["24:00:00"], result.column("t"))
+    assert_equal([-62_167_219_200_000_000], result.column("ancient"))
+    assert_equal(["294276-12-31 00:00:00"], result.column("distant"))
+    assert_equal(["{1,2}"], result.column("ids"))
+    assert_equal("int4[]", result.schema.fields[4].metadata["sqlql.pg_type"])
+    assert_equal(["(1,2)"], result.column("location"))
+    assert_equal("600", result.schema.fields[5].metadata["sqlql.pg_oid"])
+  ensure
+    conn&.close
+  end
+
+  def test_arrow_ipc_stream_and_file_end_to_end_against_real_postgresql
+    @super_conn.exec(<<~SQL)
+      DROP TABLE IF EXISTS public.arrow_metrics;
+      CREATE TABLE public.arrow_metrics (
+        id bigint PRIMARY KEY,
+        tenant_id bigint NOT NULL,
+        active boolean,
+        s_val smallint,
+        i_val integer,
+        f4 real,
+        f8 double precision,
+        price numeric(10, 2),
+        exact_num numeric,
+        label text,
+        raw_bytes bytea,
+        recorded_on date,
+        recorded_at time,
+        naive_ts timestamp,
+        utc_ts timestamptz,
+        ext_id uuid,
+        meta jsonb,
+        secret_note text
+      );
+      GRANT SELECT ON public.arrow_metrics TO sqlql_reader;
+      INSERT INTO public.arrow_metrics VALUES
+        (
+          1, 1, true, -7, 42, 1.5, 3.141592653589793, 199.95, 12345678901234567890.12345,
+          'alpha-日本語', '\\xdeadbeef', '2026-12-29', '12:34:56.123456',
+          '2026-12-29 10:15:30.123456', '2026-12-29 10:15:30.123456+00',
+          '550e8400-e29b-41d4-a716-446655440000', '{"env":"prod"}', 'top-secret'
+        ),
+        (
+          2, 1, false, NULL, NULL, 'NaN', '-Infinity', -0.05, NULL,
+          NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'hidden'
+        ),
+        (
+          3, 2, true, 1, 2, 0.0, 0.0, 1.00, 1,
+          'other-tenant', '\\x00', '2026-01-01', '00:00:00',
+          '2026-01-01 00:00:00', '2026-01-01 00:00:00+00',
+          '00000000-0000-0000-0000-000000000000', '{}', 'other-secret'
+        );
+    SQL
+
+    reader_conn = PG.connect(host: @sock_dir, user: "sqlql_reader", dbname: "sqlql_test")
+    pg_executor = SQLQL::Adapters::Pg::Executor.new(read_connection: reader_conn, statement_timeout_ms: 2000)
+
+    label_policy = SQLQL::Core::LabelPolicy.new(roles: { analyst: :internal, admin: :pii })
+    schema = SQLQL::Core::Schema.new(
+      tables: [
+        SQLQL::Core::TableConfig.new(
+          name: :arrow_metrics,
+          columns: [
+            SQLQL::Core::ColumnSpec.new(name: :id, label: :public, type: "bigint"),
+            SQLQL::Core::ColumnSpec.new(name: :tenant_id, label: :public, type: "bigint"),
+            SQLQL::Core::ColumnSpec.new(name: :active, label: :public, type: "boolean"),
+            SQLQL::Core::ColumnSpec.new(name: :s_val, label: :public, type: "smallint"),
+            SQLQL::Core::ColumnSpec.new(name: :i_val, label: :public, type: "integer"),
+            SQLQL::Core::ColumnSpec.new(name: :f4, label: :public, type: "real"),
+            SQLQL::Core::ColumnSpec.new(name: :f8, label: :public, type: "double precision"),
+            SQLQL::Core::ColumnSpec.new(name: :price, label: :public, type: "numeric(10,2)"),
+            SQLQL::Core::ColumnSpec.new(name: :exact_num, label: :public, type: "numeric"),
+            SQLQL::Core::ColumnSpec.new(name: :label, label: :public, type: "text"),
+            SQLQL::Core::ColumnSpec.new(name: :raw_bytes, label: :public, type: "bytea"),
+            SQLQL::Core::ColumnSpec.new(name: :recorded_on, label: :public, type: "date"),
+            SQLQL::Core::ColumnSpec.new(name: :recorded_at, label: :public, type: "time"),
+            SQLQL::Core::ColumnSpec.new(name: :naive_ts, label: :public, type: "timestamp"),
+            SQLQL::Core::ColumnSpec.new(name: :utc_ts, label: :public, type: "timestamptz"),
+            SQLQL::Core::ColumnSpec.new(name: :ext_id, label: :public, type: "uuid"),
+            SQLQL::Core::ColumnSpec.new(name: :meta, label: :public, type: "jsonb"),
+            SQLQL::Core::ColumnSpec.new(name: :secret_note, label: :pii, type: "text")
+          ],
+          policy: ->(ctx, q) { "tenant_id = #{q.literal(ctx[:tenant_id])}" }
+        )
+      ],
+      label_policy: label_policy
+    )
+
+    engine = SQLQL::Core::Engine.new(
+      schema: schema,
+      parser: SQLQL::Adapters::PgQuery::Parser.new,
+      executor: pg_executor,
+      max_rows: 100
+    )
+    auth = ->(_tok) { { context: { tenant_id: 1 }, role: "analyst", actor: "duckdb:1" } }
+    app = SQLQL::Adapters::Rack::App.new(
+      engine: engine,
+      executor: pg_executor,
+      authenticator: auth,
+      arrow: true,
+      arrow_batch_size: 1
+    )
+    mock = Rack::MockRequest.new(app)
+
+    # 1. Arrow IPC Stream over HTTP QUERY with user CTE (verifies sandbox CTE + user CTE nesting)
+    stream_res = mock.request(
+      "QUERY",
+      "/sqlql",
+      "CONTENT_TYPE" => "application/sql",
+      "HTTP_AUTHORIZATION" => "Bearer tok",
+      "HTTP_ACCEPT" => SQLQL::Adapters::Arrow::STREAM_MEDIA_TYPE,
+      input: "WITH scoped AS (SELECT * FROM arrow_metrics) SELECT * FROM scoped ORDER BY id"
+    )
+    assert_equal(200, stream_res.status, stream_res.body)
+    assert_equal(SQLQL::Adapters::Arrow::STREAM_MEDIA_TYPE, stream_res.headers["content-type"])
+
+    decoded = SQLQL::Adapters::Arrow.decode_stream(stream_res.body)
+    assert_equal(2, decoded.row_count)
+    assert_equal(2, decoded.batches.length)
+    assert_not_includes(decoded.schema.field_names, "secret_note")
+    assert_equal([1, 2], decoded.column("id"))
+    assert_equal([true, false], decoded.column("active"))
+    assert_equal([-7, nil], decoded.column("s_val"))
+    assert_equal([42, nil], decoded.column("i_val"))
+    assert_equal(["199.95", "-0.05"], decoded.column("price"))
+    assert_equal(["12345678901234567890.12345", nil], decoded.column("exact_num"))
+    assert_equal(["alpha-日本語", nil], decoded.column("label"))
+    assert_equal(["\xDE\xAD\xBE\xEF".b, nil], decoded.column("raw_bytes"))
+    assert_equal([Date.new(2026, 12, 29), nil], decoded.column("recorded_on"))
+    assert_equal(["550e8400-e29b-41d4-a716-446655440000", nil], decoded.column("ext_id"))
+    assert_equal(SQLQL::Adapters::Arrow::Types.decimal128(10, 2), decoded.schema.fields[7].type)
+
+    # 2. Arrow IPC File with 0 rows preserves exact PG runtime schema
+    empty_res = mock.post(
+      "/sqlql?format=arrow-file",
+      "HTTP_AUTHORIZATION" => "Bearer tok",
+      input: "SELECT id, price, utc_ts FROM arrow_metrics WHERE id = 9999"
+    )
+    assert_equal(200, empty_res.status)
+    assert_equal(SQLQL::Adapters::Arrow::FILE_MEDIA_TYPE, empty_res.headers["content-type"])
+    empty_decoded = SQLQL::Adapters::Arrow.decode_file(empty_res.body)
+    assert_equal(0, empty_decoded.row_count)
+    assert_equal(%w[id price utc_ts], empty_decoded.schema.field_names)
+    assert_equal(SQLQL::Adapters::Arrow::Types::INT64, empty_decoded.schema.fields[0].type)
+    assert_equal(SQLQL::Adapters::Arrow::Types.decimal128(10, 2), empty_decoded.schema.fields[1].type)
+    assert_equal(SQLQL::Adapters::Arrow::Types::TIMESTAMP_US_UTC, empty_decoded.schema.fields[2].type)
+
+    # 3. PII column blocked with 403 JSON error even when Arrow is requested
+    pii_res = mock.post(
+      "/sqlql?format=arrow",
+      "HTTP_AUTHORIZATION" => "Bearer tok",
+      input: "SELECT secret_note FROM arrow_metrics"
+    )
+    assert_equal(403, pii_res.status)
+    assert_equal("application/json; charset=utf-8", pii_res.headers["content-type"])
+  ensure
+    reader_conn&.close
+    @super_conn&.exec("DROP TABLE IF EXISTS public.arrow_metrics")
   end
 end
